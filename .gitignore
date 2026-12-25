@@ -1,0 +1,26 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+build/
+dist/
+*.egg-info/
+
+# Secrets & local configuration — never commit
+.env
+.env.*
+!.env.example
+config.json
+
+# Runtime state, keys, logs, DBs, caches and research outputs
+data/
+
+# Compiled macOS app bundle (built locally via scripts/build_widget.sh)
+native-widget/AutoTraderWidget.app/
+native-widget/.build/
+
+# macOS
+.DS_Store
+
+# Intermediate source icons (canonical base64 icons are embedded in Swift)
+native-widget/Icons/
