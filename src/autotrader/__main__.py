@@ -119,6 +119,14 @@ def main(argv=None):
     p_au = sub.add_parser("pm-automation")
     p_au.add_argument("action", choices=["status", "start", "stop", "install"])
     sub.add_parser("hl-status-json")
+    sub.add_parser("key-status")
+    p_vpl = sub.add_parser("venue-paper-loop")
+    p_vpl.add_argument("--once", action="store_true")
+    p_vs = sub.add_parser("venue-paper-status")
+    p_vs.add_argument("--venue", default="")
+    p_va = sub.add_parser("venue-paper-action")
+    p_va.add_argument("venue")
+    p_va.add_argument("action", choices=["toggle-on", "toggle-off", "flatten"])
     p_hwa = sub.add_parser("hl-widget-action")
     p_hwa.add_argument("action", choices=["toggle-on", "toggle-off", "flatten"])
 
@@ -143,6 +151,46 @@ def main(argv=None):
         write_env_updates({"PM_SESSION_PRIVATE_KEY": priv if priv.startswith("0x") else "0x" + priv})
         print("Generated fresh session EOA and wrote PM_SESSION_PRIVATE_KEY to .env (chmod 600). Private key NOT printed.")
         print(f"Session public address (authorize THIS address on Deposit Wallet): {pub}")
+        return 0
+
+    if args.cmd == "key-status":
+        from .keychain import key_status_json
+        print(key_status_json())
+        return 0
+
+    if args.cmd == "venue-paper-loop":
+        if args.once:
+            from .venue_paper import tick_venue_paper
+            from .config import load_config
+            conn = storage.connect()
+            out = {v: tick_venue_paper(conn, v, load_config()) for v in ("dydx", "aster", "lighter")}
+            import json as _j
+            print(_j.dumps(out))
+            conn.close()
+            return 0
+        from .venue_paper import run_venue_paper_loop
+        run_venue_paper_loop()
+        return 0
+
+    if args.cmd == "venue-paper-status":
+        from .config import load_config
+        from .venue_paper import build_venue_snapshot
+        conn = storage.connect()
+        cfg = load_config()
+        vids = [args.venue] if args.venue else list((cfg.get("perp_venues") or {"dydx": {}, "aster": {}, "lighter": {}}).keys())
+        out = {v: build_venue_snapshot(conn, v, cfg) for v in vids}
+        conn.close()
+        import json as _j
+        print(_j.dumps(out[args.venue] if args.venue else {"venues": out}))
+        return 0
+
+    if args.cmd == "venue-paper-action":
+        from .venue_paper import perform_venue_action
+        conn = storage.connect()
+        out = perform_venue_action(conn, args.venue, args.action)
+        conn.close()
+        import json as _j
+        print(_j.dumps(out))
         return 0
 
     if args.cmd == "pm-owner":

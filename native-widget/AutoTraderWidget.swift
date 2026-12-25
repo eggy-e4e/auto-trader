@@ -460,6 +460,64 @@ private enum WindowResizeGuard {
     static var active = false
 }
 
+// MARK: - Multi-DEX Paper Venue Models
+
+struct VenuePaperPosition: Decodable, Identifiable {
+    let id: Int
+    let coin: String
+    let side: String
+    let size: Double
+    let entry_price: Double
+    let mark_price: Double
+    let upnl: Double
+    let roe_pct: Double
+    let sl_price: Double
+    let tp_price: Double
+    let sl_pct: Double
+    let tp_pct: Double
+    let leverage: Double
+    let margin_usd: Double
+    let risk_usd: Double
+    let mandate: String
+    let age_min: Int
+}
+
+struct VenuePaperClosed: Decodable, Identifiable {
+    let id: Int
+    let coin: String
+    let side: String
+    let size: Double
+    let entry_price: Double
+    let exit_price: Double
+    let pnl: Double
+    let reason: String
+    let time: String
+}
+
+struct VenuePaperSnapshot: Decodable {
+    let venue: String
+    let display_name: String
+    let execution_mode: String
+    let running: Bool
+    let equity: Double
+    let base_capital: Double
+    let realized_pnl: Double
+    let unrealized_pnl: Double
+    let free_usdc: Double
+    let margin_used: Double
+    let open_count: Int
+    let max_open_positions: Int
+    let positions: [VenuePaperPosition]
+    let closed: [VenuePaperClosed]
+    let closed_count: Int
+    let strategy: String
+    let error_note: String
+}
+
+struct SimpleOkResponse: Decodable {
+    let ok: Bool
+}
+
 // MARK: - ViewModel
 
 @MainActor
@@ -473,6 +531,8 @@ final class WidgetViewModel: ObservableObject {
         didSet { UserDefaults.standard.set(compact, forKey: "widget_compact_v1") }
     }
     @Published var hlTab: Int = 0
+    @Published var perpVenue: String = "hl"
+    @Published var venueSnap: VenuePaperSnapshot?
     @Published var busy = false
     @Published var lastActionNote = ""
     @Published var hlWarning = ""
@@ -480,6 +540,9 @@ final class WidgetViewModel: ObservableObject {
     private var timer: Task<Void, Never>?
     private var refreshing = false
     private var hlRefreshing = false
+    private var venueRefreshing = false
+
+    static let paperVenueIds = ["dydx", "aster", "lighter"]
 
     init() {
         let args = CommandLine.arguments
@@ -497,6 +560,10 @@ final class WidgetViewModel: ObservableObject {
         }
         if args.contains("-hlTab1") { hlTab = 1 }
         if args.contains("-hlTab2") { hlTab = 2 }
+        if let idx = args.firstIndex(of: "-venue"), idx + 1 < args.count, Self.paperVenueIds.contains(args[idx + 1]) {
+            mode = .hyperliquid
+            perpVenue = args[idx + 1]
+        }
     }
 
     func startPolling() {
@@ -518,8 +585,25 @@ final class WidgetViewModel: ObservableObject {
         Task { await self.refresh() }
     }
 
+    func setPerpVenue(_ v: String) {
+        guard v != perpVenue else { return }
+        perpVenue = v
+        venueSnap = nil
+        lastActionNote = ""
+        Task { await self.refresh() }
+    }
+
     func refresh() async {
         if mode == .hyperliquid {
+            if perpVenue != "hl" {
+                guard !busy, !venueRefreshing else { return }
+                venueRefreshing = true
+                defer { venueRefreshing = false }
+                if let s = await runBackend(args: ["venue-paper-status", "--venue", perpVenue], timeout: 25, as: VenuePaperSnapshot.self) {
+                    self.venueSnap = s
+                }
+                return
+            }
             guard !busy, !hlRefreshing else { return }
             hlRefreshing = true
             defer { hlRefreshing = false }
@@ -571,6 +655,19 @@ final class WidgetViewModel: ObservableObject {
         }
         busy = false
     }
+
+    func performVenuePaper(action: String) async {
+        guard !busy else { return }
+        busy = true
+        lastActionNote = action == "toggle-on" ? "Starting \(perpVenue) paper sleeve…" : "Flattening \(perpVenue) paper positions & pausing…"
+        if let _: SimpleOkResponse = await runBackend(args: ["venue-paper-action", perpVenue, action], timeout: 35, as: SimpleOkResponse.self) {
+            lastActionNote = ""
+        } else {
+            lastActionNote = "Paper venue command failed — check terminal"
+        }
+        busy = false
+        await self.refresh()
+    }
 }
 
 // MARK: - Shared primitives
@@ -606,7 +703,8 @@ struct CoinIcon: View {
 
     private static let names: [String: String] = [
         "BTC": "Bitcoin", "ETH": "Ethereum", "SOL": "Solana", "NEAR": "NEAR Protocol",
-        "XMR": "Monero", "HYPE": "Hyperliquid", "USDC": "USD Coin"
+        "XMR": "Monero", "HYPE": "Hyperliquid", "USDC": "USD Coin", "AVAX": "Avalanche",
+        "DOGE": "Dogecoin", "LINK": "Chainlink", "SUI": "Sui"
     ]
 
     private static let images: [String: NSImage] = {
@@ -1107,6 +1205,7 @@ struct AutoTraderWidgetView: View {
     @State private var killHovered = false
 
     private var isHL: Bool { vm.mode == .hyperliquid }
+    private var isPaperVenue: Bool { isHL && vm.perpVenue != "hl" }
     private var theme: ThemeSpec { isHL ? .hl : .pm }
 
     private var isLiveRunning: Bool {
@@ -1115,6 +1214,10 @@ struct AutoTraderWidgetView: View {
     }
 
     private var statusLabel: String {
+        if isPaperVenue {
+            guard let s = vm.venueSnap else { return "LOADING" }
+            return s.running ? "PAPER" : "STOPPED"
+        }
         if isHL {
             guard let s = vm.hl else { return "LOADING" }
             if s.halted { return "HALTED" }
@@ -1131,6 +1234,9 @@ struct AutoTraderWidgetView: View {
     }
 
     private var statusColor: Color {
+        if isPaperVenue {
+            return (vm.venueSnap?.running ?? false) ? theme.accent : Palette.textTertiary
+        }
         if isHL {
             guard let s = vm.hl else { return Palette.textTertiary }
             if s.halted { return Palette.danger }
@@ -1183,8 +1289,15 @@ struct AutoTraderWidgetView: View {
                     densitySwitcher
                 }
                 .padding(.horizontal, 18)
-                .padding(.bottom, 9)
-                if vm.compact {
+                .padding(.bottom, isHL ? 8 : 9)
+                if isHL {
+                    perpVenueSwitcher
+                        .padding(.horizontal, 18)
+                        .padding(.bottom, 7)
+                }
+                if isPaperVenue {
+                    venuePaperContent
+                } else if vm.compact {
                     compactContent
                 } else if isHL {
                     hlContent
@@ -1213,6 +1326,9 @@ struct AutoTraderWidgetView: View {
         .animation(.easeInOut(duration: 0.18), value: confirmingKill)
         .task {
             vm.startPolling()
+            if CommandLine.arguments.contains("-settings") {
+                SettingsWindowController.shared.show()
+            }
         }
     }
 
@@ -1255,10 +1371,20 @@ struct AutoTraderWidgetView: View {
             Spacer()
 
             IconActionButton(
+                icon: "gearshape",
+                tint: Palette.textSecondary,
+                hoverTint: theme.accent,
+                size: 24,
+                help: "Settings & Keychain key setup"
+            ) {
+                SettingsWindowController.shared.show()
+            }
+
+            IconActionButton(
                 icon: "arrow.clockwise",
                 tint: Palette.textSecondary,
                 hoverTint: theme.accent,
-                size: 26,
+                size: 24,
                 help: "Refresh now"
             ) {
                 Task { await vm.refresh() }
@@ -1267,7 +1393,7 @@ struct AutoTraderWidgetView: View {
             IconActionButton(
                 icon: vm.pinned ? "pin.fill" : "pin",
                 tint: vm.pinned ? theme.accent : Palette.textSecondary,
-                size: 26,
+                size: 24,
                 help: "Pin always on top"
             ) {
                 vm.pinned.toggle()
@@ -1278,7 +1404,7 @@ struct AutoTraderWidgetView: View {
                 tint: Palette.textSecondary,
                 hoverTint: Color.white,
                 hoverBg: Palette.danger.opacity(0.25),
-                size: 26,
+                size: 24,
                 help: "Close widget (bots keep running)"
             ) {
                 NSApplication.shared.terminate(nil)
@@ -1290,6 +1416,7 @@ struct AutoTraderWidgetView: View {
     // MARK: Kill switch pill & density switch
 
     private var killIsRunning: Bool {
+        if isPaperVenue { return vm.venueSnap?.running ?? false }
         if isHL { return vm.hl?.automation.running ?? false }
         return (vm.snap?.automation.running ?? false) && !(vm.snap?.stopped ?? false)
     }
@@ -1305,14 +1432,16 @@ struct AutoTraderWidgetView: View {
             if confirmingKill {
                 confirmingKill = false
                 Task {
-                    if isHL { await vm.performHL(action: "toggle-off") }
+                    if isPaperVenue { await vm.performVenuePaper(action: "toggle-off") }
+                    else if isHL { await vm.performHL(action: "toggle-off") }
                     else { await vm.perform(action: "toggle-off") }
                 }
-            } else if killIsRunning || (vm.snap?.halted ?? false) || (vm.hl?.halted ?? false) {
+            } else if killIsRunning || (isHL && !isPaperVenue && (vm.hl?.halted ?? false)) || (!isHL && (vm.snap?.halted ?? false)) {
                 confirmingKill = true
             } else {
                 Task {
-                    if isHL { await vm.performHL(action: "toggle-on") }
+                    if isPaperVenue { await vm.performVenuePaper(action: "toggle-on") }
+                    else if isHL { await vm.performHL(action: "toggle-on") }
                     else { await vm.perform(action: "toggle-on") }
                 }
             }
@@ -1355,11 +1484,260 @@ struct AutoTraderWidgetView: View {
         }
         .help(
             confirmingKill
-                ? "CONFIRM STOP: click again within 4s to \(isHL ? "flatten positions and stop HL testnet loop" : "cancel open bids and stop real PM bot"). Click away to cancel."
+                ? (isPaperVenue
+                    ? "CONFIRM STOP: click again within 4s to flatten \(vm.perpVenue) PAPER positions ($0 real money) and pause the sleeve."
+                    : "CONFIRM STOP: click again within 4s to \(isHL ? "flatten positions and stop HL testnet loop" : "cancel open bids and stop real PM bot"). Click away to cancel.")
                 : (killIsRunning
-                    ? "Kill switch: click to arm STOP (then click again to confirm). \(isHL ? "Flattens testnet positions & stops loop." : "Cancels bids & stops real bot.")"
-                    : "Bot loop is off — click to start it (\(isHL ? "HL testnet" : "Polymarket live")).")
+                    ? (isPaperVenue
+                        ? "Paper sleeve kill switch (only \(vm.perpVenue) paper; real bots unaffected). Click twice to flatten & stop."
+                        : "Kill switch: click to arm STOP (then click again to confirm). \(isHL ? "Flattens testnet positions & stops loop." : "Cancels bids & stops real bot.")")
+                    : "Paper sleeve paused — click to start simulated trading (zero real orders).")
         )
+    }
+
+    // MARK: Multi-DEX paper venue switcher & content
+
+    private static let paperVenueMeta: [(id: String, label: String)] = [
+        ("hl", "HL Testnet"), ("dydx", "dYdX"), ("aster", "Aster"), ("lighter", "Lighter")
+    ]
+
+    private var perpVenueSwitcher: some View {
+        HStack(spacing: 3) {
+            ForEach(Self.paperVenueMeta, id: \.id) { item in
+                let sel = vm.perpVenue == item.id
+                Button {
+                    withAnimation(.easeOut(duration: 0.18)) { vm.setPerpVenue(item.id) }
+                } label: {
+                    Text(item.label)
+                        .font(.system(size: 9.5, weight: sel ? .bold : .semibold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        .foregroundStyle(sel ? Color(red: 0.01, green: 0.13, blue: 0.08) : Palette.textSecondary)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 22)
+                        .background(
+                            sel ? AnyShapeStyle(LinearGradient(colors: [theme.btnOnTop, theme.btnOnBottom], startPoint: .topLeading, endPoint: .bottomTrailing)) : AnyShapeStyle(Color.clear)
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(PressScaleStyle(scale: 0.97))
+                .help(item.id == "hl" ? "Hyperliquid testnet mock orders (official testnet exchange)" : "\(item.label) perpetuals — real-time public market data with simulated paper fills ($0 real money, no API keys)")
+            }
+        }
+        .padding(3)
+        .background(Color.black.opacity(0.30), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(theme.accent.opacity(0.22), lineWidth: 0.8))
+    }
+
+    @ViewBuilder
+    private var venuePaperContent: some View {
+        let s = vm.venueSnap
+        VStack(spacing: 7) {
+            VStack(spacing: 6) {
+                HStack {
+                    MicroLabel("\(s?.display_name.uppercased() ?? vm.perpVenue.uppercased()) · SIMULATED PERPS", color: theme.accent.opacity(0.95))
+                    Spacer()
+                    Text("PAPER · $0 REAL")
+                        .font(.system(size: 8, weight: .heavy))
+                        .tracking(0.4)
+                        .foregroundStyle(Color(red: 0.01, green: 0.13, blue: 0.08))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(theme.accent, in: Capsule())
+                }
+                HStack(alignment: .lastTextBaseline) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(String(format: "$%.2f", s?.equity ?? 0))
+                            .font(.system(size: vm.compact ? 24 : 30, weight: .semibold))
+                            .monospacedDigit()
+                            .foregroundStyle(Palette.textPrimary)
+                        Text("mock equity · \(Int(s?.base_capital ?? 1000)) base")
+                            .font(.system(size: 8.5, weight: .medium))
+                            .foregroundStyle(Palette.textTertiary)
+                    }
+                    Spacer()
+                    VStack(alignment: .trailing, spacing: 2) {
+                        Text("NET PNL")
+                            .font(.system(size: 8, weight: .bold))
+                            .foregroundStyle(Palette.textSecondary)
+                        let net = (s?.realized_pnl ?? 0) + (s?.unrealized_pnl ?? 0)
+                        Text(String(format: "%+.2f", net))
+                            .font(.system(size: 14, weight: .bold, design: .monospaced))
+                            .foregroundStyle(net >= 0 ? theme.accent : Palette.danger)
+                    }
+                }
+                Rectangle().fill(Palette.hairline).frame(height: 1)
+                HStack(spacing: 0) {
+                    compactStatUsdc("FREE", String(format: "$%.2f", s?.free_usdc ?? 0), "Free simulated USDC margin")
+                    verticalDivider
+                    compactStat("MARGIN", String(format: "$%.2f", s?.margin_used ?? 0), Palette.textPrimary)
+                    verticalDivider
+                    compactStat("uPnL", String(format: "%+.2f", s?.unrealized_pnl ?? 0), (s?.unrealized_pnl ?? 0) >= 0 ? theme.accent : Palette.danger)
+                    verticalDivider
+                    compactStat("REALIZED", String(format: "%+.2f", s?.realized_pnl ?? 0), (s?.realized_pnl ?? 0) >= 0 ? theme.accent : Palette.danger)
+                }
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, vm.compact ? 7 : 9)
+            .bentoSurface(radius: 13, tint: theme.accent)
+            .padding(.horizontal, 14)
+
+            if !vm.lastActionNote.isEmpty {
+                Text(vm.lastActionNote)
+                    .font(.system(size: 9, weight: .medium))
+                    .foregroundStyle(theme.accent)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16)
+            }
+            if let err = s?.error_note, !err.isEmpty {
+                Text("Market data warning: \(err)")
+                    .font(.system(size: 8.5, weight: .medium))
+                    .foregroundStyle(Palette.warn)
+                    .lineLimit(1)
+                    .padding(.horizontal, 16)
+            }
+
+            if !vm.compact {
+                Text("\(s?.strategy ?? "Loading strategy…") · live public mids, paper fills")
+                    .font(.system(size: 8.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(Palette.textSecondary)
+                    .lineLimit(2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 7))
+                    .padding(.horizontal, 14)
+            }
+
+            HStack(spacing: 5) {
+                MicroLabel("OPEN POSITIONS", color: Palette.textSecondary)
+                Text("\(s?.open_count ?? 0)/\(s?.max_open_positions ?? 4)")
+                    .font(.system(size: 9, weight: .heavy, design: .monospaced))
+                    .foregroundStyle(theme.accent)
+                Spacer()
+                Text(s?.running == true ? "loop running" : "paused (SL/TP still watched)")
+                    .font(.system(size: 8.5, weight: .medium))
+                    .foregroundStyle(Palette.textTertiary)
+            }
+            .padding(.horizontal, 15)
+
+            ScrollView(showsIndicators: false) {
+                VStack(spacing: 5) {
+                    if let s, s.positions.isEmpty {
+                        HStack(spacing: 7) {
+                            Image(systemName: s.running ? "dot.radiowaves.left.and.right" : "pause.circle").font(.system(size: 12)).foregroundStyle(theme.accent)
+                            Text(s.running ? "Scanning closed candles for setups…" : "Paused — click PAPER pill in header to resume")
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(Palette.textSecondary)
+                            Spacer()
+                        }
+                        .padding(10)
+                        .bentoSurface(radius: 10, hoverable: false, tint: theme.accent)
+                    } else if s != nil {
+                        ForEach(s!.positions) { p in paperPosRow(p, compact: vm.compact) }
+                    } else {
+                        HStack {
+                            ProgressView().controlSize(.small)
+                            Text("Fetching \(vm.perpVenue) public market data…").font(.system(size: 10)).foregroundStyle(Palette.textSecondary)
+                        }
+                        .padding(14)
+                    }
+                }
+                .frame(width: 352)
+            }
+            .frame(width: 352)
+            .frame(height: vm.compact ? 102 : 224, alignment: .top)
+            .frame(maxWidth: .infinity)
+
+            if let s {
+                HStack {
+                    MicroLabel("RECENT CLOSED", color: Palette.textTertiary)
+                    Spacer()
+                    Text("\(s.closed_count) total closed")
+                        .font(.system(size: 8.5, weight: .medium, design: .monospaced))
+                        .foregroundStyle(Palette.textTertiary)
+                }
+                .frame(width: 352)
+                .frame(maxWidth: .infinity)
+                if s.closed.isEmpty {
+                    HStack {
+                        Text("None yet — every position carries a hard SL & locked TP").font(.system(size: 9, weight: .medium)).foregroundStyle(Palette.textSecondary)
+                        Spacer()
+                    }
+                    .frame(width: 352)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Color.white.opacity(0.03), in: RoundedRectangle(cornerRadius: 7))
+                    .frame(maxWidth: .infinity)
+                } else {
+                    VStack(spacing: 4) {
+                        ForEach(Array(s.closed.prefix(vm.compact ? 1 : 5))) { c in
+                            HStack(spacing: 6) {
+                                Circle().fill(c.pnl >= 0 ? theme.accent : Palette.danger).frame(width: 5, height: 5)
+                                Text(c.coin).font(.system(size: 9.5, weight: .bold)).foregroundStyle(Palette.textPrimary).frame(width: 36, alignment: .leading)
+                                Text(c.reason.replacingOccurrences(of: "_", with: " ")).font(.system(size: 8.5, weight: .medium)).foregroundStyle(Palette.textSecondary).lineLimit(1)
+                                Spacer(minLength: 4)
+                                Text(String(format: "%+.2f", c.pnl)).font(.system(size: 9.5, weight: .semibold, design: .monospaced)).foregroundStyle(c.pnl >= 0 ? theme.accent : Palette.danger)
+                                Text(c.time).font(.system(size: 8, design: .monospaced)).foregroundStyle(Palette.textTertiary)
+                            }
+                            .frame(width: 332)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Color.white.opacity(0.03), in: RoundedRectangle(cornerRadius: 6))
+                        }
+                    }
+                    .frame(width: 352)
+                    .frame(maxWidth: .infinity)
+                }
+            }
+        }
+        .frame(width: 380)
+        .padding(.bottom, 6)
+    }
+
+    private func paperPosRow(_ p: VenuePaperPosition, compact: Bool) -> some View {
+        let long = p.side == "BUY"
+        let sideColor = long ? theme.accent : Palette.danger
+        return HStack(spacing: 8) {
+            CoinIcon(symbol: p.coin, size: 24, customTip: "\(p.coin) on \(vm.venueSnap?.display_name ?? vm.perpVenue) · SL \(fmtPrice(p.sl_price)) / TP \(fmtPrice(p.tp_price))")
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 4) {
+                    Text(long ? "LONG" : "SHORT")
+                        .font(.system(size: 7.5, weight: .heavy))
+                        .foregroundStyle(sideColor)
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1)
+                        .background(sideColor.opacity(0.15), in: RoundedRectangle(cornerRadius: 3))
+                    Text("\(Int(p.leverage))x").font(.system(size: 8, weight: .bold, design: .monospaced)).foregroundStyle(Palette.textSecondary)
+                    Text(p.coin).font(.system(size: 9.5, weight: .bold)).foregroundStyle(Palette.textPrimary)
+                }
+                Text("SL \(fmtPrice(p.sl_price)) · TP \(fmtPrice(p.tp_price))")
+                    .font(.system(size: 8, weight: .medium, design: .monospaced))
+                    .foregroundStyle(Palette.textTertiary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            VStack(alignment: .trailing, spacing: 2) {
+                Text(String(format: "%+.3f", p.upnl))
+                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                    .foregroundStyle(p.upnl >= 0 ? theme.accent : Palette.danger)
+                    .lineLimit(1)
+                Text("@ \(fmtPrice(p.mark_price)) · ROE \(String(format: "%+.1f", p.roe_pct))%")
+                    .font(.system(size: 7.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(Palette.textTertiary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+            .frame(width: 118, alignment: .trailing)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, compact ? 5 : 6)
+        .frame(width: 352)
+        .bentoSurface(radius: 10, hoverable: false, tint: theme.accent)
+        .help("\(p.coin) \(p.side) \(String(format: "%.5g", p.size)) @ \(fmtPrice(p.entry_price))\nSL \(fmtPrice(p.sl_price)) (\(String(format: "%+.2f", p.sl_pct))% from entry) · TP \(fmtPrice(p.tp_price)) (\(String(format: "%+.2f", p.tp_pct))%)\nMargin $\(String(format: "%.2f", p.margin_usd)) · risk $\(String(format: "%.2f", p.risk_usd)) · \(p.age_min)m old · simulated paper position")
     }
 
     private var densitySwitcher: some View {
@@ -2844,6 +3222,308 @@ struct AutoTraderWidgetView: View {
         .padding(.vertical, 20)
         .padding(.horizontal, 12)
         .bentoSurface(radius: 13, hoverable: false, tint: theme.accent)
+    }
+}
+
+// MARK: - Keychain Settings window
+
+struct KeyStatusInfo: Codable {
+    let present: Bool
+    let source: String?
+    let public_info: String?
+    let label: String
+    let group: String
+}
+
+struct KeyStatusResponse: Codable {
+    let available: Bool
+    let keys: [String: KeyStatusInfo]
+}
+
+struct KeyFieldSpec: Identifiable {
+    let id: String
+    let group: String
+    let label: String
+    let secret: Bool
+    let tip: String
+}
+
+let keyFieldSpecs: [KeyFieldSpec] = [
+    KeyFieldSpec(id: "PM_SESSION_PRIVATE_KEY", group: "Polymarket", label: "CLOB Session Private Key", secret: true, tip: "CLOB-only trading key (no withdrawals). Master EOA key is NEVER accepted here."),
+    KeyFieldSpec(id: "PM_DEPOSIT_WALLET_ADDRESS", group: "Polymarket", label: "Deposit Wallet Address", secret: false, tip: "Public Deposit Wallet address paired with the session key."),
+    KeyFieldSpec(id: "HL_AGENT_PRIVATE_KEY", group: "Hyperliquid", label: "Agent / API Private Key", secret: true, tip: "Used for testnet orders only when data/hl_testnet_agent.json is absent. Loop refuses mainnet URLs."),
+    KeyFieldSpec(id: "HL_MASTER_ADDRESS", group: "Hyperliquid", label: "Master Public Address", secret: false, tip: "Public wallet address used for account queries."),
+    KeyFieldSpec(id: "DYDX_PRIVATE_KEY", group: "dYdX Chain", label: "Wallet Private Key (hex)", secret: true, tip: "Stored in Keychain for future live opt-in. Paper sleeves need no key."),
+    KeyFieldSpec(id: "ASTER_API_KEY", group: "Aster", label: "API Key", secret: true, tip: "Stored in Keychain for future live opt-in. Paper sleeves need no key."),
+    KeyFieldSpec(id: "ASTER_API_SECRET", group: "Aster", label: "API Secret", secret: true, tip: "Stored in Keychain for future live opt-in. Paper sleeves need no key."),
+    KeyFieldSpec(id: "LIGHTER_API_PRIVATE_KEY", group: "Lighter", label: "API Private Key", secret: true, tip: "Stored in Keychain for future live opt-in. Paper sleeves need no key."),
+]
+
+enum KeychainBridge {
+    private static func runSecurity(_ args: [String]) -> (Bool, String) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/security")
+        p.arguments = args
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = pipe
+        do {
+            try p.run()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            p.waitUntilExit()
+            let text = String(data: data, encoding: .utf8) ?? ""
+            return (p.terminationStatus == 0, text.trimmingCharacters(in: .whitespacesAndNewlines))
+        } catch {
+            return (false, error.localizedDescription)
+        }
+    }
+
+    static func save(key: String, value: String) async -> (Bool, String) {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains("\n") else {
+            return (false, "Value is empty")
+        }
+        return await withCheckedContinuation { cont in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let (ok, msg) = runSecurity(["add-generic-password", "-U", "-A", "-s", "com.autotrader.keys", "-a", key, "-w", trimmed])
+                cont.resume(returning: (ok, ok ? "Saved to macOS Keychain" : "Keychain write failed: \(msg.prefix(80))"))
+            }
+        }
+    }
+
+    static func delete(key: String) async -> Bool {
+        await withCheckedContinuation { cont in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let (ok, _) = runSecurity(["delete-generic-password", "-s", "com.autotrader.keys", "-a", key])
+                cont.resume(returning: ok)
+            }
+        }
+    }
+}
+
+@MainActor
+final class SettingsViewModel: ObservableObject {
+    @Published var status: KeyStatusResponse?
+    @Published var fields: [String: String] = [:]
+    @Published var notes: [String: String] = [:]
+    @Published var busyKey: String?
+
+    func refresh() async {
+        status = await runBackend(args: ["key-status"], as: KeyStatusResponse.self)
+    }
+
+    func save(_ key: String) {
+        guard let val = fields[key], !val.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            notes[key] = "Type a value first"
+            return
+        }
+        busyKey = key
+        Task {
+            let (ok, msg) = await KeychainBridge.save(key: key, value: val)
+            fields[key] = ""
+            notes[key] = msg
+            busyKey = nil
+            await refresh()
+            if !ok { return }
+            Task {
+                try? await Task.sleep(nanoseconds: 4_000_000_000)
+                if notes[key] == "Saved to macOS Keychain" { notes[key] = nil }
+            }
+        }
+    }
+
+    func clear(_ key: String) {
+        busyKey = key
+        Task {
+            let ok = await KeychainBridge.delete(key: key)
+            notes[key] = ok ? "Removed from Keychain" : "No Keychain item removed"
+            busyKey = nil
+            await refresh()
+        }
+    }
+}
+
+struct SettingsView: View {
+    @StateObject private var model = SettingsViewModel()
+    private let groups = ["Polymarket", "Hyperliquid", "dYdX Chain", "Aster", "Lighter"]
+
+    var body: some View {
+        ZStack {
+            LinearGradient(
+                colors: [Color(red: 0.09, green: 0.07, blue: 0.09), Color(red: 0.05, green: 0.08, blue: 0.07)],
+                startPoint: .topLeading, endPoint: .bottomTrailing
+            )
+            .ignoresSafeArea()
+
+            VStack(spacing: 12) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("KEYS & SETUP")
+                            .font(.system(size: 14, weight: .heavy))
+                            .tracking(1.2)
+                            .foregroundStyle(Palette.textPrimary)
+                        Text("Stored encrypted in macOS Keychain (com.autotrader.keys). Secrets are never read back into this UI.")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(Palette.textSecondary)
+                    }
+                    Spacer()
+                    Button { SettingsWindowController.shared.close() } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 18))
+                            .foregroundStyle(Palette.textSecondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                HStack(spacing: 8) {
+                    Image(systemName: "lock.shield.fill").foregroundStyle(Palette.live)
+                    Text("Master EOA private keys are NEVER accepted. For Polymarket use a CLOB-scoped session key.")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(Palette.textPrimary)
+                    Spacer()
+                }
+                .padding(9)
+                .background(Palette.live.opacity(0.10), in: RoundedRectangle(cornerRadius: 9))
+
+                ScrollView(showsIndicators: false) {
+                    VStack(spacing: 12) {
+                        ForEach(groups, id: \.self) { group in
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text(group.uppercased())
+                                    .font(.system(size: 10, weight: .heavy))
+                                    .tracking(1.1)
+                                    .foregroundStyle(Palette.accent)
+                                ForEach(keyFieldSpecs.filter { $0.group == group }) { spec in
+                                    fieldRow(spec)
+                                }
+                            }
+                            .padding(11)
+                            .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 11))
+                        }
+                    }
+                    .padding(.bottom, 4)
+                }
+
+                HStack {
+                    Text("dYdX, Aster and Lighter sleeves currently run in paper mode and need no keys.")
+                        .font(.system(size: 10))
+                        .foregroundStyle(Palette.textTertiary)
+                    Spacer()
+                    Button("Refresh") { Task { await model.refresh() } }
+                        .buttonStyle(.bordered)
+                        .tint(.gray)
+                }
+            }
+            .padding(16)
+        }
+        .frame(width: 500, height: 660)
+        .task { await model.refresh() }
+    }
+
+    private func fieldRow(_ spec: KeyFieldSpec) -> some View {
+        let st = model.status?.keys[spec.id]
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Text(spec.label).font(.system(size: 11.5, weight: .semibold)).foregroundStyle(Palette.textPrimary)
+                Spacer()
+                if let st, st.present {
+                    Text(sourceBadge(st.source) + (st.public_info.map { " · " + shortAddr($0) } ?? ""))
+                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(Palette.live)
+                } else {
+                    Text("not set").font(.system(size: 9.5)).foregroundStyle(Palette.textTertiary)
+                }
+            }
+            HStack(spacing: 6) {
+                Group {
+                    if spec.secret {
+                        SecureField("Enter to save in Keychain…", text: bindingFor(spec.id))
+                    } else {
+                        TextField("Enter public address / value…", text: bindingFor(spec.id))
+                    }
+                }
+                .textFieldStyle(.plain)
+                .font(.system(size: 11, design: .monospaced))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+                .background(Color.black.opacity(0.35), in: RoundedRectangle(cornerRadius: 7))
+                .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.white.opacity(0.12)))
+
+                Button(model.busyKey == spec.id ? "…" : "Save") { model.save(spec.id) }
+                    .buttonStyle(.borderedProminent)
+                    .tint(Palette.accent)
+                    .disabled(model.busyKey != nil)
+
+                if st?.source == "keychain" {
+                    Button("Clear") { model.clear(spec.id) }
+                        .buttonStyle(.bordered)
+                        .disabled(model.busyKey != nil)
+                }
+            }
+            Text(model.notes[spec.id] ?? spec.tip)
+                .font(.system(size: 9.5))
+                .foregroundStyle(model.notes[spec.id] != nil ? Palette.accent : Palette.textTertiary)
+                .lineLimit(2)
+        }
+        .help(spec.tip)
+    }
+
+    private func bindingFor(_ key: String) -> Binding<String> {
+        Binding(get: { model.fields[key] ?? "" }, set: { model.fields[key] = $0 })
+    }
+
+    private func sourceBadge(_ src: String?) -> String {
+        switch src {
+        case "keychain": return "● KEYCHAIN"
+        case "env": return "● .env"
+        case "file": return "● agent file"
+        default: return "● active"
+        }
+    }
+
+    private func shortAddr(_ s: String) -> String {
+        guard s.count > 16 else { return s }
+        return String(s.prefix(8)) + "…" + String(s.suffix(4))
+    }
+}
+
+final class SettingsWindowController: NSObject, NSWindowDelegate {
+    static let shared = SettingsWindowController()
+    private var window: NSWindow?
+
+    func show() {
+        if let w = window {
+            NSApp.setActivationPolicy(.regular)
+            w.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+        let win = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 500, height: 660),
+            styleMask: [.titled, .closable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        win.title = "AutoTrader Settings"
+        win.titlebarAppearsTransparent = true
+        win.isReleasedWhenClosed = false
+        win.delegate = self
+        win.contentViewController = NSHostingController(rootView: SettingsView())
+        win.setContentSize(NSSize(width: 500, height: 660))
+        win.center()
+        window = win
+        NSApp.setActivationPolicy(.regular)
+        win.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func close() {
+        window?.close()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        window = nil
+        NSApp.setActivationPolicy(.accessory)
     }
 }
 

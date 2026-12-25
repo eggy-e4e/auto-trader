@@ -31,16 +31,33 @@ def ensure_private(path=ENV_PATH):
         os.chmod(path, 0o600)
 
 
+KEYCHAIN_OVERRIDABLE = ("PM_SESSION_PRIVATE_KEY", "PM_DEPOSIT_WALLET_ADDRESS")
+
+
 def load_env(path=ENV_PATH, override=False):
     path = Path(path)
-    if not path.exists():
-        return {}
-    ensure_private(path)
-    vals = parse_env_text(path.read_text(encoding="utf-8"))
-    for k, v in vals.items():
-        if override or not os.environ.get(k):
-            os.environ[k] = v
+    initial_env = dict(os.environ)
+    vals = {}
+    if path.exists():
+        ensure_private(path)
+        vals = parse_env_text(path.read_text(encoding="utf-8"))
+        for k, v in vals.items():
+            if override or not os.environ.get(k):
+                os.environ[k] = v
+    if sys_platform_darwin():
+        from .keychain import get_secret
+        for k in KEYCHAIN_OVERRIDABLE:
+            if k not in initial_env:
+                kv = get_secret(k)
+                if kv:
+                    os.environ[k] = kv
+                    vals[k] = kv
     return vals
+
+
+def sys_platform_darwin():
+    import sys
+    return sys.platform == "darwin"
 
 
 def write_env_updates(updates, path=ENV_PATH):

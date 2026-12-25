@@ -492,5 +492,119 @@
         "virtual_capital_usd": 120.0
       }
     ]
+  },
+  "venue_paper_poll_sec": 25,
+  "perp_venues": {
+    "dydx": {
+      "enabled": true,
+      "execution_mode": "paper",
+      "virtual_capital_usd": 1000.0,
+      "leverage": 5.0,
+      "risk_usd": 1.5,
+      "max_margin_per_position_usd": 30.0,
+      "max_positions": 4,
+      "min_order_notional_usd": 10.0,
+      "stop": {
+        "mode": "fixed",
+        "bps": 150
+      },
+      "tp_rr": 1.5,
+      "exit_flip": true,
+      "direction": "both",
+      "taker_fee_bps": 5.0,
+      "maker_fee_bps": 2.0,
+      "slip_bps": 2.0,
+      "cooldown_min": 20,
+      "coins": [
+        "BTC",
+        "ETH",
+        "SOL",
+        "AVAX",
+        "LINK"
+      ],
+      "signal": {
+        "kind": "ema_state",
+        "tf_min": 15,
+        "params": {
+          "fast": 9,
+          "slow": 21,
+          "min_adx": 20
+        }
+      }
+    },
+    "aster": {
+      "enabled": true,
+      "execution_mode": "paper",
+      "virtual_capital_usd": 1000.0,
+      "leverage": 5.0,
+      "risk_usd": 1.5,
+      "max_margin_per_position_usd": 30.0,
+      "max_positions": 4,
+      "min_order_notional_usd": 10.0,
+      "stop": {
+        "mode": "fixed",
+        "bps": 150
+      },
+      "tp_rr": 1.5,
+      "exit_flip": true,
+      "direction": "both",
+      "taker_fee_bps": 4.5,
+      "maker_fee_bps": 2.0,
+      "slip_bps": 2.0,
+      "cooldown_min": 20,
+      "coins": [
+        "BTC",
+        "ETH",
+        "SOL",
+        "DOGE",
+        "SUI"
+      ],
+      "signal": {
+        "kind": "ema_state",
+        "tf_min": 15,
+        "params": {
+          "fast": 9,
+          "slow": 21,
+          "min_adx": 20
+        }
+      }
+    },
+    "lighter": {
+      "enabled": true,
+      "execution_mode": "paper",
+      "virtual_capital_usd": 1000.0,
+      "leverage": 5.0,
+      "risk_usd": 1.5,
+      "max_margin_per_position_usd": 30.0,
+      "max_positions": 4,
+      "min_order_notional_usd": 10.0,
+      "stop": {
+        "mode": "fixed",
+        "bps": 150
+      },
+      "tp_rr": 1.5,
+      "exit_flip": true,
+      "direction": "both",
+      "taker_fee_bps": 2.0,
+      "maker_fee_bps": 0.0,
+      "slip_bps": 2.0,
+      "cooldown_min": 20,
+      "coins": [
+        "BTC",
+        "ETH",
+        "SOL",
+        "NEAR",
+        "HYPE"
+      ],
+      "signal": {
+        "kind": "ema_state",
+        "tf_min": 15,
+        "params": {
+          "fast": 9,
+          "slow": 21,
+          "min_adx": 20
+        }
+      }
+    }
   }
 }

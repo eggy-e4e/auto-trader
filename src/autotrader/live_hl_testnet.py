@@ -78,11 +78,22 @@ def assert_testnet_url(base_url):
 
 def get_testnet_clients():
     base_url = assert_testnet_url(C.TESTNET_API_URL)
-    data = json.loads(AGENT_KEY_PATH.read_text(encoding="utf-8"))
-    master = data["master"]
-    agent = Account.from_key(data["private_key"])
-    if agent.address.lower() != data["agent_address"].lower():
-        raise RuntimeError("Stored agent key does not match recorded agent address")
+    if AGENT_KEY_PATH.exists():
+        data = json.loads(AGENT_KEY_PATH.read_text(encoding="utf-8"))
+        master = data["master"]
+        agent = Account.from_key(data["private_key"])
+        if agent.address.lower() != data["agent_address"].lower():
+            raise RuntimeError("Stored agent key does not match recorded agent address")
+    else:
+        from .envfile import load_env
+        from .keychain import get_secret
+
+        load_env()
+        pk = (get_secret("HL_AGENT_PRIVATE_KEY") or os.environ.get("HL_AGENT_PRIVATE_KEY") or "").strip()
+        master = (get_secret("HL_MASTER_ADDRESS") or os.environ.get("HL_MASTER_ADDRESS") or "").strip()
+        if not pk or not master:
+            raise RuntimeError("Missing HL testnet agent: run hl_testnet_authorize, or save HL_AGENT_PRIVATE_KEY and HL_MASTER_ADDRESS in Keychain/.env")
+        agent = Account.from_key(pk)
     aex = Exchange(agent, base_url=base_url, account_address=master)
     info = Info(base_url, skip_ws=True)
     return aex, info, master
