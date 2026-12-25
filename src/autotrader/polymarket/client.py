@@ -101,6 +101,10 @@ def fetch_tag_moneylines(tag_id, limit=100):
 
 
 def get_books(token_ids):
+    from concurrent.futures import ThreadPoolExecutor
+    from urllib.parse import quote
+    from ..util import http_bytes
+
     ids = [str(t) for t in dict.fromkeys(token_ids) if t]
     books = {}
     for i in range(0, len(ids), 50):
@@ -112,15 +116,20 @@ def get_books(token_ids):
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=20) as resp:
+            with urllib.request.urlopen(req, timeout=10) as resp:
                 rows = json.loads(resp.read().decode())
         except Exception:
+            def _one(tid):
+                raw = http_bytes(f"{CLOB}/book?token_id={quote(tid)}", timeout=5, retries=0)
+                return json.loads(raw.decode())
+
             rows = []
-            for t in chunk:
-                try:
-                    rows.append(get_json(f"{CLOB}/book", params={"token_id": t}))
-                except Exception:
-                    pass
+            with ThreadPoolExecutor(max_workers=10) as ex:
+                for fut in [ex.submit(_one, t) for t in chunk]:
+                    try:
+                        rows.append(fut.result(timeout=12))
+                    except Exception:
+                        pass
         for b in rows:
             bids = [float(x["price"]) for x in b.get("bids", []) if x.get("price") is not None]
             asks = [float(x["price"]) for x in b.get("asks", []) if x.get("price") is not None]

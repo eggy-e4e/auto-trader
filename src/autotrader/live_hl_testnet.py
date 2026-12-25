@@ -943,10 +943,23 @@ def tick_hl_testnet(conn):
     return ("; ".join(actions) if actions else f"scanning_open={len(pos_map)}") + f"_dd=${max(0.0, state['peak_equity']-state['equity']):.2f}"
 
 
+class _HlTickTimeout(BaseException):
+    pass
+
+
 def run_loop():
+    import threading
     from . import hl_shadow_lab
     hl = load_config().get("hyperliquid_testnet", {})
     interval = int(hl.get("poll_interval_sec", 30))
+    tick_budget = float(hl.get("tick_timeout_sec", 180) or 180)
+    use_alarm = threading.current_thread() is threading.main_thread() and hasattr(signal, "setitimer")
+
+    def _on_alarm(_a, _b):
+        raise _HlTickTimeout(f"tick exceeded {tick_budget:.0f}s wall-clock budget")
+
+    if use_alarm:
+        signal.signal(signal.SIGALRM, _on_alarm)
     print(f"HL TESTNET mandate loop starting: url={TESTNET_URL} ($0 real, isolated, maker-first, per-pair mandates={len(hl.get('mandates') or {})}, daily_lim={hl.get('daily_loss_limit_usd')}, max_dd={hl.get('max_drawdown_usd')}, every {interval}s).", flush=True)
     stopping = False
 
@@ -960,9 +973,22 @@ def run_loop():
     while not stopping:
         conn = storage.connect()
         try:
-            r = tick_hl_testnet(conn)
+            if use_alarm:
+                signal.setitimer(signal.ITIMER_REAL, tick_budget)
+            try:
+                r = tick_hl_testnet(conn)
+            finally:
+                if use_alarm:
+                    signal.setitimer(signal.ITIMER_REAL, 0)
             errors = 0
             print(f"[{time.strftime('%H:%M:%S')}] hl-testnet tick: {r}", flush=True)
+        except _HlTickTimeout as e:
+            errors += 1
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            print(f"[{time.strftime('%H:%M:%S')}] hl-testnet TICK TIMEOUT ({errors}): {e}", flush=True)
         except Exception as e:
             errors += 1
             try:
@@ -975,9 +1001,21 @@ def run_loop():
             except Exception:
                 pass
         try:
-            sh = hl_shadow_lab.shadow_tick(conn)
+            if use_alarm:
+                signal.setitimer(signal.ITIMER_REAL, tick_budget)
+            try:
+                sh = hl_shadow_lab.shadow_tick(conn)
+            finally:
+                if use_alarm:
+                    signal.setitimer(signal.ITIMER_REAL, 0)
             if sh:
                 print(f"[{time.strftime('%H:%M:%S')}] shadow: {sh}", flush=True)
+        except _HlTickTimeout as e:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            print(f"[{time.strftime('%H:%M:%S')}] shadow TICK TIMEOUT: {e}", flush=True)
         except Exception as e:
             try:
                 conn.rollback()
@@ -985,6 +1023,8 @@ def run_loop():
                 pass
             print(f"[{time.strftime('%H:%M:%S')}] shadow tick ERROR: {type(e).__name__}: {str(e)[:160]}", flush=True)
         finally:
+            if use_alarm:
+                signal.setitimer(signal.ITIMER_REAL, 0)
             conn.close()
         if stopping:
             break

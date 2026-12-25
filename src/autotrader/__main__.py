@@ -161,7 +161,6 @@ def main(argv=None):
     if args.cmd == "venue-paper-loop":
         if args.once:
             from .venue_paper import tick_venue_paper
-            from .config import load_config
             conn = storage.connect()
             out = {v: tick_venue_paper(conn, v, load_config()) for v in ("dydx", "aster", "lighter")}
             import json as _j
@@ -173,7 +172,6 @@ def main(argv=None):
         return 0
 
     if args.cmd == "venue-paper-status":
-        from .config import load_config
         from .venue_paper import build_venue_snapshot
         conn = storage.connect()
         cfg = load_config()
@@ -269,7 +267,7 @@ def main(argv=None):
         conn = storage.connect()
         try:
             storage.kv_set(conn, "pm_live_port_last_refresh_ts", "0")
-            _refresh_live_portfolio(conn, load_config()["polymarket"])
+            _refresh_live_portfolio(conn, load_config()["polymarket"], maintain=False)
         finally:
             conn.close()
         return 0
@@ -412,27 +410,67 @@ def main(argv=None):
                     print("Refusing live loop without --confirm LIVE.", file=sys.stderr)
                     return 2
                 print(f"Starting PM LIVE loop every {args.interval}s (max $4/bet, min 5 shares, post-only GTD re-quote; caps 10 filled/day & 40 filled/week; attempt caps in config). Run `stop` to cancel all and halt.", flush=True)
+                import signal
+                import threading
+
+                tick_budget = float(cfg["polymarket"].get("live_tick_timeout_sec", 180))
+                use_alarm = threading.current_thread() is threading.main_thread() and hasattr(signal, "setitimer")
+
+                class _TickTimeout(BaseException):
+                    pass
+
+                def _on_tick_alarm(signum, frame):
+                    raise _TickTimeout(f"tick exceeded {tick_budget:.0f}s wall-clock budget (aborted fail-closed)")
+
+                if use_alarm:
+                    signal.signal(signal.SIGALRM, _on_tick_alarm)
                 while True:
+                    t_start = time.monotonic()
+                    if use_alarm:
+                        signal.setitimer(signal.ITIMER_REAL, tick_budget)
                     try:
                         if stop_file_exists() or storage.is_halted(conn, "pm"):
                             maintain_live(conn, cfg, client)
                             print(f"[{time.strftime('%H:%M:%S')}] Stopped/halted — session orders canceled (if any).", flush=True)
                         else:
                             results, port, placed, _ = scan_live_pm(conn, cfg, client=client, place=True, confirm_live="LIVE")
-                            try:
-                                from .live_status import save_port_cache
-                                save_port_cache(port)
-                            except Exception:
-                                pass
-                            if placed:
-                                print(f"[{time.strftime('%H:%M:%S')}] PLACED {len(placed)} LIVE orders (equity ${port.get('equity',0):.2f})", flush=True)
+                            elapsed = time.monotonic() - t_start
+                            if port.get("error"):
+                                eq = port.get("equity")
+                                eq_s = f"last cached equity ${eq:.2f}" if eq is not None else "equity unknown"
+                                print(f"[{time.strftime('%H:%M:%S')}] tick error (fail-closed, 0 placed, {elapsed:.0f}s): {port['error']} ({eq_s})", flush=True)
                             else:
-                                print(f"[{time.strftime('%H:%M:%S')}] tick ok — equity ${port.get('equity',0):.2f}, exp ${port.get('open_exposure_total',0):.2f}, 0 placed", flush=True)
+                                try:
+                                    from .live_status import save_port_cache
+                                    save_port_cache(port)
+                                except Exception:
+                                    pass
+                                if placed:
+                                    print(f"[{time.strftime('%H:%M:%S')}] PLACED {len(placed)} LIVE orders (equity ${port.get('equity',0):.2f}, {elapsed:.0f}s)", flush=True)
+                                else:
+                                    print(f"[{time.strftime('%H:%M:%S')}] tick ok — equity ${port.get('equity',0):.2f}, exp ${port.get('open_exposure_total',0):.2f}, 0 placed ({elapsed:.0f}s)", flush=True)
                         from .live_status import build_status_snapshot
-                        build_status_snapshot(conn)
+                        build_status_snapshot(conn, refresh_live=False)
                         storage.cleanup_signal_log(conn)
+                    except _TickTimeout as e:
+                        print(f"[{time.strftime('%H:%M:%S')}] {e} — reconnecting client next tick", flush=True)
+                        try:
+                            conn.rollback()
+                        except Exception:
+                            pass
+                        try:
+                            client.close()
+                        except Exception:
+                            pass
+                        try:
+                            client = get_session_client()
+                        except Exception as ce:
+                            print(f"[{time.strftime('%H:%M:%S')}] client reconnect failed: {str(ce)[:120]}", flush=True)
                     except Exception as e:
                         print(f"[{time.strftime('%H:%M:%S')}] live loop error (fail-closed, retrying next tick): {str(e)[:160]}", flush=True)
+                    finally:
+                        if use_alarm:
+                            signal.setitimer(signal.ITIMER_REAL, 0)
                     time.sleep(args.interval)
         finally:
             client.close()

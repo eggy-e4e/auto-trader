@@ -25,8 +25,16 @@ class TestKeychain(unittest.TestCase):
 
         def fake_run(cmd, **kwargs):
             if cmd[1] == "add-generic-password":
+                self.assertNotIn("-A", cmd)
+                self.assertNotIn("-U", cmd)
+                self.assertEqual(cmd[-1], "-w")
+                self.assertIn("-T", cmd)
+                secret = kwargs.get("input", "").splitlines()[0]
+                self.assertTrue(secret)
+                for arg in cmd:
+                    self.assertNotIn(secret, str(arg))
                 key = cmd[cmd.index("-a") + 1]
-                store[key] = cmd[cmd.index("-w") + 1]
+                store[key] = secret
                 return mock.Mock(returncode=0, stdout="", stderr="")
             if cmd[1] == "find-generic-password":
                 key = cmd[cmd.index("-a") + 1]
@@ -43,9 +51,17 @@ class TestKeychain(unittest.TestCase):
             self.assertIsNone(keychain.get_secret("ASTER_API_KEY"))
             keychain.set_secret("ASTER_API_KEY", "my-secret-api-key-123")
             self.assertEqual(keychain.get_secret("ASTER_API_KEY"), "my-secret-api-key-123")
+            keychain.set_secret("ASTER_API_KEY", "my-rotated-secret-456")
+            self.assertEqual(keychain.get_secret("ASTER_API_KEY"), "my-rotated-secret-456")
             self.assertTrue(keychain.delete_secret("ASTER_API_KEY"))
             keychain.get_secret.cache_clear()
             self.assertIsNone(keychain.get_secret("ASTER_API_KEY"))
+
+    def test_set_secret_rejects_newlines(self):
+        with self.assertRaises(ValueError):
+            keychain.set_secret("ASTER_API_KEY", "line1\nline2")
+        with self.assertRaises(ValueError):
+            keychain.set_secret("ASTER_API_KEY", "line1\rline2")
 
     def test_envfile_keychain_overrides_dotenv_only_when_not_explicit_env(self):
         with tempfile.TemporaryDirectory() as td:

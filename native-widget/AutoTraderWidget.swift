@@ -139,6 +139,7 @@ struct BetRow: Codable, Identifiable {
     let best_bid: Double?
     let best_ask: Double?
     let spread: Double?
+    let model_prob: Double?
     let sold_shares: Double?
     let sale_proceeds: Double?
     let note: String?
@@ -374,7 +375,9 @@ func runBackend<T: Decodable>(args: [String], timeout: TimeInterval = 30, as typ
             if done.wait(timeout: .now() + timeout) == .timedOut {
                 proc.terminate()
                 usleep(300_000)
-                if proc.isRunning { proc.interrupt() }
+                if proc.isRunning {
+                    kill(proc.processIdentifier, SIGKILL)
+                }
                 outPipe.fileHandleForReading.closeFile()
                 cont.resume(returning: nil)
                 return
@@ -408,6 +411,7 @@ struct GlassBackdrop: NSViewRepresentable {
 struct WindowAccessor: NSViewRepresentable {
     @Binding var pinned: Bool
     @Binding var compact: Bool
+    var contentHeight: CGFloat = 700
 
     func makeNSView(context: Context) -> NSView {
         let v = NSView()
@@ -432,7 +436,7 @@ struct WindowAccessor: NSViewRepresentable {
         if !win.hasShadow { win.hasShadow = true }
         if !win.isMovableByWindowBackground { win.isMovableByWindowBackground = true }
         if win.toolbar != nil { win.toolbar = nil }
-        let target = NSSize(width: 380, height: compact ? 430 : 700)
+        let target = NSSize(width: 380, height: contentHeight)
         let cur = win.contentView?.frame.size ?? .zero
         let needsResize = abs(cur.width - target.width) > 0.5 || abs(cur.height - target.height) > 0.5
         if needsResize {
@@ -447,7 +451,11 @@ struct WindowAccessor: NSViewRepresentable {
                 let oldTop = w.frame.maxY
                 let oldLeft = w.frame.minX
                 w.setContentSize(pinnedTarget)
-                w.setFrameOrigin(NSPoint(x: oldLeft, y: oldTop - w.frame.height))
+                var newOrigin = NSPoint(x: oldLeft, y: oldTop - w.frame.height)
+                if let sv = (w.screen ?? NSScreen.main)?.visibleFrame {
+                    newOrigin.y = min(max(newOrigin.y, sv.minY + 8), sv.maxY - 8 - w.frame.height)
+                }
+                w.setFrameOrigin(newOrigin)
             }
         } else {
             if win.contentMinSize != target { win.contentMinSize = target }
@@ -678,6 +686,11 @@ func centsText(_ v: Double?) -> String {
     return c == c.rounded() ? "\(Int(c))¢" : String(format: "%.1f¢", c)
 }
 
+func centsExact(_ v: Double?) -> String {
+    guard let v else { return "—" }
+    return String(format: "%.2f¢", v * 100)
+}
+
 extension Double {
     var clean: String { self == self.rounded() ? String(Int(self)) : String(format: "%.2f", self) }
     var clean2: String { String(format: "%.2f", self) }
@@ -696,15 +709,131 @@ private enum CoinIconAssets {
     ]
 }
 
+private final class CoinIconStore: ObservableObject {
+    static let shared = CoinIconStore()
+
+    @Published private var fetched: [String: NSImage] = [:]
+    private let lock = NSLock()
+    private var attempted: Set<String> = []
+    private let ioQueue = DispatchQueue(label: "com.autotrader.coin-icons", qos: .utility, attributes: .concurrent)
+
+    private var bundledDir: String { (projectRoot as NSString).appendingPathComponent("assets/icons/coins") }
+    private var localDir: String { (projectRoot as NSString).appendingPathComponent("data/coin_icons") }
+
+    private func candidates(for key: String) -> [String] {
+        var out = [key]
+        if key.hasPrefix("K"), key.count > 1 {
+            let stripped = String(key.dropFirst())
+            out.append(stripped)
+        }
+        return out
+    }
+
+    func image(for key: String) -> NSImage? {
+        if let img = fetched[key] { return img }
+        for cand in candidates(for: key) {
+            for dir in [bundledDir, localDir] {
+                let path = (dir as NSString).appendingPathComponent("\(cand).png")
+                if FileManager.default.fileExists(atPath: path), let img = NSImage(contentsOfFile: path) {
+                    return img
+                }
+            }
+        }
+        fetchIfNeeded(key: key)
+        return nil
+    }
+
+    private func fetchIfNeeded(key: String) {
+        guard key.range(of: "^[A-Z0-9_-]{1,20}$", options: .regularExpression) != nil else { return }
+        lock.lock()
+        if attempted.contains(key) {
+            lock.unlock()
+            return
+        }
+        attempted.insert(key)
+        lock.unlock()
+
+        ioQueue.async { [weak self] in
+            guard let self = self else { return }
+            let candidates = self.candidates(for: key)
+            for cand in candidates {
+                guard let url = URL(string: "https://app.hyperliquid.xyz/coins/\(cand).svg") else { continue }
+                var req = URLRequest(url: url)
+                req.timeoutInterval = 15
+                var resultData: Data?
+                let sem = DispatchSemaphore(value: 0)
+                URLSession.shared.dataTask(with: req) { data, resp, _ in
+                    defer { sem.signal() }
+                    guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
+                          let data = data, data.count > 100, data.count < 2_000_000 else { return }
+                    let ct = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+                    let head = String(data: data.prefix(1024), encoding: .utf8) ?? ""
+                    guard (ct.contains("svg") || head.contains("<svg")), !head.contains("<html") else { return }
+                    guard head.contains("<svg") else { return }
+                    resultData = data
+                }.resume()
+                _ = sem.wait(timeout: .now() + 20)
+                guard let svgData = resultData else { continue }
+                if let img = self.rasterizeSVG(svgData, key: key, stem: cand) {
+                    DispatchQueue.main.async {
+                        self.fetched[key] = img
+                    }
+                    return
+                }
+            }
+        }
+    }
+
+    private func rasterizeSVG(_ data: Data, key: String, stem: String) -> NSImage? {
+        let fm = FileManager.default
+        let tmp = NSTemporaryDirectory()
+        let tmpSVG = (tmp as NSString).appendingPathComponent("autotrader_\(key)_\(UUID().uuidString.prefix(6)).svg")
+        let tmpPNG = tmpSVG + ".png"
+        do {
+            try data.write(to: URL(fileURLWithPath: tmpSVG), options: .atomic)
+            defer {
+                try? fm.removeItem(atPath: tmpSVG)
+                try? fm.removeItem(atPath: tmpPNG)
+            }
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/qlmanage")
+            p.arguments = ["-t", "-s", "128", "-o", tmp, tmpSVG]
+            p.standardOutput = FileHandle.nullDevice
+            p.standardError = FileHandle.nullDevice
+            try p.run()
+            p.waitUntilExit()
+            guard p.terminationStatus == 0,
+                  let pngData = try? Data(contentsOf: URL(fileURLWithPath: tmpPNG)),
+                  let img = NSImage(data: pngData),
+                  img.size.width > 0, img.size.height > 0 else { return nil }
+            let destDir = URL(fileURLWithPath: localDir, isDirectory: true)
+            try? fm.createDirectory(at: destDir, withIntermediateDirectories: true)
+            let dest = destDir.appendingPathComponent("\(key).png")
+            try? pngData.write(to: dest, options: .atomic)
+            return img
+        } catch {
+            return nil
+        }
+    }
+}
+
 struct CoinIcon: View {
     let symbol: String
     var size: CGFloat = 24
     var customTip: String? = nil
 
+    @ObservedObject private var store = CoinIconStore.shared
+
     private static let names: [String: String] = [
         "BTC": "Bitcoin", "ETH": "Ethereum", "SOL": "Solana", "NEAR": "NEAR Protocol",
         "XMR": "Monero", "HYPE": "Hyperliquid", "USDC": "USD Coin", "AVAX": "Avalanche",
-        "DOGE": "Dogecoin", "LINK": "Chainlink", "SUI": "Sui"
+        "DOGE": "Dogecoin", "LINK": "Chainlink", "SUI": "Sui", "ARB": "Arbitrum",
+        "OP": "Optimism", "WIF": "dogwifhat", "PEPE": "Pepe", "TIA": "Celestia",
+        "INJ": "Injective", "APT": "Aptos", "AAVE": "Aave", "LTC": "Litecoin",
+        "BCH": "Bitcoin Cash", "UNI": "Uniswap", "ADA": "Cardano", "XRP": "XRP",
+        "BNB": "BNB", "JUP": "Jupiter", "PYTH": "Pyth Network", "ONDO": "Ondo",
+        "TAO": "Bittensor", "WLD": "Worldcoin", "DYDX": "dYdX", "GMX": "GMX",
+        "ENA": "Ethena", "ATOM": "Cosmos", "FIL": "Filecoin", "SEI": "Sei"
     ]
 
     private static let images: [String: NSImage] = {
@@ -721,7 +850,7 @@ struct CoinIcon: View {
         let key = symbol.uppercased()
         let tip = customTip ?? (Self.names[key].map { "\($0) (\(key))" } ?? key)
         Group {
-            if let img = Self.images[key] {
+            if let img = Self.images[key] ?? store.image(for: key) {
                 Image(nsImage: img)
                     .resizable()
                     .interpolation(.high)
@@ -957,67 +1086,89 @@ struct OpenBetCardView: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
-            LeagueBadge(league: b.league, size: 40)
-                .padding(.top, 1)
+            LeagueBadge(league: b.league, size: 34)
+                .padding(.top, 2)
 
-            VStack(alignment: .leading, spacing: 9) {
+            VStack(alignment: .leading, spacing: 8) {
                 Text(b.question ?? "—")
-                    .font(.system(size: 12.5, weight: .medium))
+                    .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(Palette.textPrimary)
                     .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
+                    .layoutPriority(1)
                 HStack(spacing: 7) {
                     OutcomePill(outcome: b.outcome, price: b.price)
                     Text((b.size_matched ?? 0) > 0 ? "\((b.size_matched ?? 0).clean)/\((b.shares ?? 0).clean) sh" : "\((b.shares ?? 0).clean) sh")
                         .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                         .foregroundStyle(Palette.textPrimary.opacity(0.88))
+                        .lineLimit(1)
+                        .fixedSize()
                     Text("$\(String(format: "%.2f", b.stake ?? 0))")
                         .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                         .foregroundStyle(Palette.textSecondary)
+                        .lineLimit(1)
+                        .fixedSize()
                 }
             }
 
             Spacer(minLength: 4)
 
-            VStack(alignment: .trailing, spacing: 5) {
+            VStack(alignment: .trailing, spacing: 4) {
                 HStack(spacing: 4.5) {
                     Circle()
                         .fill(isLivePos ? Palette.danger : Palette.bidding)
                         .frame(width: 5, height: 5)
                         .opacity(isLivePos ? (breathing ? 1.0 : 0.45) : 1.0)
                     Text(isLivePos ? "LIVE" : "BIDDING")
-                        .font(.system(size: 9, weight: .bold))
-                        .tracking(0.9)
+                        .font(.system(size: 8.5, weight: .bold))
+                        .tracking(0.8)
                         .foregroundStyle(isLivePos ? Palette.danger : Palette.bidding)
                 }
-                Text("\(centsText(b.price)) → \(centsText(b.best_bid))")
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(Palette.textPrimary)
-                    .help("Your bid \(centsText(b.price)) → current best bid \(centsText(b.best_bid))")
-                if let spr = b.spread {
-                    Text("SPR \(centsText(spr))")
+                VStack(alignment: .trailing, spacing: 1) {
+                    Text("\(centsExact(b.price))→\(centsExact(b.best_bid))")
+                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(Palette.textPrimary)
+                        .fixedSize()
+                        .help("Our entry bid \(centsExact(b.price)) → current market best bid \(centsExact(b.best_bid)) (both market prices, not model fair)")
+                    Text("ENTRY → MKT BID")
+                        .font(.system(size: 7, weight: .semibold))
+                        .tracking(0.4)
+                        .foregroundStyle(Palette.textTertiary)
+                }
+                if b.model_prob != nil {
+                    Text("FAIR \(centsExact(b.model_prob))")
                         .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(Palette.live)
+                        .fixedSize()
+                        .help("External bookmaker sharp fair \(centsExact(b.model_prob)) — pre-match take-profit triggers on price rising to sharp fair / +30% from entry, or +5¢ above fair")
+                }
+                if let spr = b.spread {
+                    Text("ASK \(centsExact(b.best_ask)) · \(centsExact(spr))")
+                        .font(.system(size: 9, weight: .semibold, design: .monospaced))
                         .foregroundStyle(spr > 0.03 ? Palette.accent : Palette.textSecondary)
-                        .padding(.horizontal, 6)
+                        .fixedSize()
+                        .padding(.horizontal, 5)
                         .padding(.vertical, 2)
                         .background(Color.white.opacity(0.08))
                         .clipShape(RoundedRectangle(cornerRadius: 4))
-                        .help("Best bid \(centsText(b.best_bid)) / Best ask \(centsText(b.best_ask))")
+                        .help("Best ask \(centsExact(b.best_ask)) · spread \(centsExact(spr)) (best bid \(centsExact(b.best_bid)) / best ask \(centsExact(b.best_ask)))")
                 } else {
-                    Text("\(centsText(b.best_bid))/\(centsText(b.best_ask))")
-                        .font(.system(size: 9.5, design: .monospaced))
+                    Text("ASK \(centsExact(b.best_ask))")
+                        .font(.system(size: 9, design: .monospaced))
                         .foregroundStyle(Palette.textSecondary)
+                        .fixedSize()
                 }
                 if (b.sold_shares ?? 0) > 0 {
                     let gain = (b.sale_proceeds ?? 0) - (b.sold_shares ?? 0) * (b.price ?? 0)
                     Text("TP \(String(format: "%+.2f", gain))")
                         .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
                         .foregroundStyle(gain >= 0 ? Palette.live : Palette.danger)
+                        .fixedSize()
                         .help("Partial take-profit: sold \((b.sold_shares ?? 0).clean) sh for $\((b.sale_proceeds ?? 0).clean2)")
                 }
             }
         }
-        .padding(15)
+        .padding(12)
         .background(
             LinearGradient(
                 colors: hovered
@@ -1138,9 +1289,11 @@ struct OutcomePill: View {
     private var tint: Color { isNo ? Palette.danger : Palette.live }
 
     var body: some View {
-        Text("\(outcome ?? "Yes") \(centsText(price))")
+        Text("\(outcome ?? "Yes") \(centsExact(price))")
             .font(.system(size: 10, weight: .semibold))
             .monospacedDigit()
+            .lineLimit(1)
+            .fixedSize()
             .foregroundStyle(tint)
             .padding(.horizontal, 7)
             .padding(.vertical, 3)
@@ -1263,6 +1416,21 @@ struct AutoTraderWidgetView: View {
         return !s.positions.isEmpty ? Palette.warn : Palette.textTertiary
     }
 
+    private var rootHeight: CGFloat {
+        if vm.compact {
+            if isHL || isPaperVenue { return 430 }
+            let n = min(max(vm.snap?.open_bets.count ?? 0, 1), 8)
+            return min(545, max(300, 172 + CGFloat(n) * 47))
+        }
+        if !isHL && !isPaperVenue && tab == 0, let bets = vm.snap?.open_bets, !bets.isEmpty {
+            let n = min(bets.count, 8)
+            let needed = 470 + CGFloat(n) * 108
+            let cap = max(700, min(1040, (NSScreen.screens.first?.visibleFrame.height ?? 1130) - 90))
+            return min(cap, max(700, needed))
+        }
+        return 700
+    }
+
     var body: some View {
         ZStack {
             GlassBackdrop()
@@ -1307,8 +1475,7 @@ struct AutoTraderWidgetView: View {
             }
             .frame(maxHeight: .infinity, alignment: .top)
         }
-        .frame(width: 380, height: vm.compact ? 430 : 700)
-        .fixedSize(horizontal: true, vertical: true)
+        .frame(width: 380, height: rootHeight)
         .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 20, style: .continuous)
@@ -1320,7 +1487,7 @@ struct AutoTraderWidgetView: View {
                     lineWidth: 1
                 )
         )
-        .background(WindowAccessor(pinned: $vm.pinned, compact: $vm.compact))
+        .background(WindowAccessor(pinned: $vm.pinned, compact: $vm.compact, contentHeight: rootHeight))
         .animation(.easeInOut(duration: 0.25), value: vm.mode)
         .animation(.easeInOut(duration: 0.22), value: vm.compact)
         .animation(.easeInOut(duration: 0.18), value: confirmingKill)
@@ -1360,6 +1527,8 @@ struct AutoTraderWidgetView: View {
                 Text("REAL $")
                     .font(.system(size: 8, weight: .heavy))
                     .tracking(0.6)
+                    .lineLimit(1)
+                    .fixedSize()
                     .foregroundStyle(Color.white)
                     .padding(.horizontal, 5)
                     .padding(.vertical, 2)
@@ -1865,6 +2034,7 @@ struct AutoTraderWidgetView: View {
             compactTradeList
                 .padding(.horizontal, 14)
                 .padding(.bottom, 10)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
     }
 
@@ -2134,18 +2304,26 @@ struct AutoTraderWidgetView: View {
         let isLive = (b.size_matched ?? 0) > 0 || b.status == "FILLED"
         return HStack(spacing: 8) {
             LeagueBadge(league: b.league, size: 24)
-            VStack(alignment: .leading, spacing: 2.5) {
+            VStack(alignment: .leading, spacing: 3) {
                 Text(b.question ?? "—")
                     .font(.system(size: 10.5, weight: .medium))
                     .foregroundStyle(Palette.textPrimary)
                     .lineLimit(1)
                 HStack(spacing: 5) {
-                    Text("\(b.outcome ?? "") \(centsText(b.price))")
+                    Text("\(b.outcome ?? "") \(centsExact(b.price))")
                         .font(.system(size: 9, weight: .semibold, design: .monospaced))
                         .foregroundStyle(theme.accent)
+                        .fixedSize()
                     Text("\((b.size_matched ?? 0).clean)/\((b.shares ?? 0).clean) sh")
                         .font(.system(size: 8.5, design: .monospaced))
                         .foregroundStyle(Palette.textSecondary)
+                        .fixedSize()
+                    if let fair = b.model_prob {
+                        Text("FAIR \(centsExact(fair))")
+                            .font(.system(size: 8, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(Palette.live)
+                            .fixedSize()
+                    }
                 }
             }
             Spacer(minLength: 4)
@@ -2153,13 +2331,15 @@ struct AutoTraderWidgetView: View {
                 Text(isLive ? "LIVE" : "BIDDING")
                     .font(.system(size: 8, weight: .heavy))
                     .foregroundStyle(isLive ? Palette.danger : Palette.bidding)
-                Text("\(centsText(b.price))→\(centsText(b.best_bid))")
-                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                Text("\(centsExact(b.price))→\(centsExact(b.best_bid))")
+                    .font(.system(size: 9, weight: .semibold, design: .monospaced))
                     .foregroundStyle(Palette.textPrimary)
+                    .fixedSize()
+                    .help("Entry bid → current market best bid")
             }
         }
         .padding(.horizontal, 9)
-        .padding(.vertical, 7)
+        .padding(.vertical, 6)
         .bentoSurface(radius: 10, hoverable: false, tint: theme.accent)
     }
 
@@ -2402,7 +2582,7 @@ struct AutoTraderWidgetView: View {
                 )
             }
         }
-        .frame(maxHeight: .infinity, alignment: .top)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
 
     private var historyView: some View {
@@ -3260,15 +3440,23 @@ let keyFieldSpecs: [KeyFieldSpec] = [
 ]
 
 enum KeychainBridge {
-    private static func runSecurity(_ args: [String]) -> (Bool, String) {
+    private static func runSecurity(_ args: [String], stdin: String? = nil) -> (Bool, String) {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/security")
         p.arguments = args
         let pipe = Pipe()
         p.standardOutput = pipe
         p.standardError = pipe
+        let inputPipe = stdin != nil ? Pipe() : nil
+        if let inputPipe { p.standardInput = inputPipe }
         do {
             try p.run()
+            if let inputPipe, let stdin {
+                if let data = stdin.data(using: .utf8) {
+                    try? inputPipe.fileHandleForWriting.write(contentsOf: data)
+                }
+                try? inputPipe.fileHandleForWriting.close()
+            }
             let data = pipe.fileHandleForReading.readDataToEndOfFile()
             p.waitUntilExit()
             let text = String(data: data, encoding: .utf8) ?? ""
@@ -3280,13 +3468,23 @@ enum KeychainBridge {
 
     static func save(key: String, value: String) async -> (Bool, String) {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !trimmed.contains("\n") else {
+        guard !trimmed.isEmpty, !trimmed.contains("\n"), !trimmed.contains("\r") else {
             return (false, "Value is empty")
         }
         return await withCheckedContinuation { cont in
             DispatchQueue.global(qos: .userInitiated).async {
-                let (ok, msg) = runSecurity(["add-generic-password", "-U", "-A", "-s", "com.autotrader.keys", "-a", key, "-w", trimmed])
-                cont.resume(returning: (ok, ok ? "Saved to macOS Keychain" : "Keychain write failed: \(msg.prefix(80))"))
+                _ = runSecurity(["delete-generic-password", "-s", "com.autotrader.keys", "-a", key])
+                let (ok, msg) = runSecurity(
+                    ["add-generic-password", "-s", "com.autotrader.keys", "-a", key, "-T", "/usr/bin/security", "-w"],
+                    stdin: "\(trimmed)\n\(trimmed)\n"
+                )
+                guard ok else {
+                    cont.resume(returning: (false, "Keychain write failed: \(msg.prefix(80))"))
+                    return
+                }
+                let (readOk, readBack) = runSecurity(["find-generic-password", "-s", "com.autotrader.keys", "-a", key, "-w"])
+                let verified = readOk && readBack == trimmed
+                cont.resume(returning: (verified, verified ? "Saved to macOS Keychain" : "Keychain write verification failed"))
             }
         }
     }

@@ -20,7 +20,8 @@
     "soccer_series": {
       "epl": "10188",
       "laliga": "10193",
-      "ucl": "10204"
+      "ucl": "10204",
+      "championship": "10355"
     },
     "soccer_league_csv": {
       "E0": "epl",
@@ -88,7 +89,7 @@
       "max_legs": 2,
       "monthly_budget_usd": 5.0
     },
-    "live_order_ttl_minutes": 120,
+    "live_order_ttl_minutes": 720,
     "live_max_orders_per_day": 10,
     "live_max_orders_per_week": 40,
     "live_max_attempts_per_day": 40,
@@ -110,7 +111,22 @@
     "sell_minutes_to_start_min": 10,
     "sell_cooldown_minutes": 15,
     "sell_max_cancel_per_tick": 4,
-    "live_max_sells_per_day": 20
+    "live_max_sells_per_day": 20,
+    "live_strategy": "external_sharp_fair",
+    "external_series_div": {
+      "epl": "E0",
+      "championship": "E1"
+    },
+    "external_min_edge": 0.02,
+    "external_cancel_min_edge": 0.01,
+    "external_stake_usd": 1.0,
+    "external_price_band_min": 0.08,
+    "external_price_band_max": 0.8,
+    "external_odds_refresh_hours": 6,
+    "external_max_odds_age_hours": 24,
+    "external_tp_pct": 0.3,
+    "external_tp_min_profit_per_share": 0.03,
+    "live_tick_timeout_sec": 180
   },
   "hyperliquid": {
     "mode": "paper",
@@ -491,7 +507,8 @@
         ],
         "virtual_capital_usd": 120.0
       }
-    ]
+    ],
+    "tick_timeout_sec": 180
   },
   "venue_paper_poll_sec": 25,
   "perp_venues": {
@@ -606,5 +623,6 @@
         }
       }
     }
-  }
+  },
+  "venue_paper_tick_timeout_sec": 90
 }

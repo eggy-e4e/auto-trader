@@ -548,3 +548,82 @@ class TestSellTakeProfit(unittest.TestCase):
         self.assertEqual(client.place_limit_order.call_count, 1)
         _, kw = client.place_limit_order.call_args
         self.assertEqual((kw["side"], kw["post_only"]), ("SELL", True))
+
+
+class TestLiveStallSafeguards(unittest.TestCase):
+    def _mem_conn(self):
+        import sqlite3
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+        conn.executescript(storage.SCHEMA)
+        return conn
+
+    def test_save_port_cache_never_overwrites_good_cache_with_error(self):
+        import json
+        from autotrader.live_status import save_port_cache
+        conn = self._mem_conn()
+        save_port_cache({"equity": 25.0, "cash_usd": 20.3, "open_exposure_total": 4.7}, conn)
+        good = storage.kv_get(conn, "pm_live_port_cache_json")
+        save_port_cache({"error": "timeout"}, conn)
+        save_port_cache({"equity": None}, conn)
+        self.assertEqual(storage.kv_get(conn, "pm_live_port_cache_json"), good)
+        self.assertEqual(json.loads(good)["equity"], 25.0)
+        conn.close()
+
+    def test_error_port_preserves_last_known_equity(self):
+        from autotrader.live_pm import _error_port
+        from autotrader.live_status import save_port_cache
+        conn = self._mem_conn()
+        save_port_cache({"equity": 25.0, "cash_usd": 20.3, "open_exposure_total": 4.7}, conn)
+        p = _error_port(conn, "boom")
+        self.assertEqual(p["equity"], 25.0)
+        self.assertEqual(p["open_exposure_total"], 4.7)
+        self.assertIn("boom", p["error"])
+        self.assertEqual(p["open_count"], 999)
+        conn.close()
+
+    def test_maintain_live_skips_while_another_process_holds_lock(self):
+        import fcntl
+        import tempfile
+        from autotrader import live_pm
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "paper.sqlite"
+            import sqlite3
+            conn = sqlite3.connect(str(db_path))
+            conn.row_factory = sqlite3.Row
+            conn.executescript(storage.SCHEMA)
+            lock_file = Path(str(db_path)).with_suffix(".maintain.lock")
+            with open(lock_file, "w") as lf:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+                with mock.patch.object(live_pm, "stop_file_exists", return_value=False), \
+                     mock.patch.object(live_pm, "_maintain_live_impl") as impl:
+                    live_pm.maintain_live(conn, {"polymarket": {}}, object())
+                    impl.assert_not_called()
+            conn.close()
+
+    def test_get_books_fallback_uses_bounded_parallel_http(self):
+        import json
+        from autotrader.polymarket import client as pm_client
+
+        class FakeResp:
+            headers = {}
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+            def read1(self, n=-1):
+                if self.done:
+                    return b""
+                self.done = True
+                return json.dumps({"asset_id": "t1", "bids": [{"price": "0.11"}], "asks": [{"price": "0.12"}], "tick_size": "0.01"}).encode()
+
+        fake_http_bytes = mock.Mock(side_effect=lambda url, timeout=25, retries=2: json.dumps({
+            "asset_id": url.split("token_id=")[-1], "bids": [{"price": "0.11"}], "asks": [{"price": "0.12"}], "tick_size": "0.01"
+        }).encode())
+        with mock.patch("urllib.request.urlopen", side_effect=TimeoutError("batch books down")), \
+             mock.patch("autotrader.util.http_bytes", fake_http_bytes):
+            books = pm_client.get_books(["a", "b", "c"])
+        self.assertEqual(set(books.keys()), {"a", "b", "c"})
+        self.assertEqual(books["a"]["best_bid"], 0.11)
+        for c in fake_http_bytes.call_args_list:
+            self.assertEqual(c.kwargs, {"timeout": 5, "retries": 0})

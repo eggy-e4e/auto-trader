@@ -93,6 +93,8 @@ def _row_dict(r):
 
 
 def save_port_cache(port, conn=None):
+    if not port or port.get("error") or port.get("equity") is None:
+        return
     slim = {
         "equity": port.get("equity"),
         "cash_usd": port.get("cash_usd"),
@@ -114,7 +116,7 @@ def save_port_cache(port, conn=None):
             c.close()
 
 
-def _refresh_live_portfolio(conn, pm_cfg):
+def _refresh_live_portfolio(conn, pm_cfg, maintain=True):
     import time
 
     last = float(storage.kv_get(conn, "pm_live_port_last_refresh_ts", "0") or 0)
@@ -126,7 +128,8 @@ def _refresh_live_portfolio(conn, pm_cfg):
     cfg = load_config()
     client = get_session_client()
     try:
-        maintain_live(conn, cfg, client)
+        if maintain:
+            maintain_live(conn, cfg, client)
         port, _, _ = _live_portfolio(conn, cfg["polymarket"], client, {})
         save_port_cache(port, conn)
         open_tids = [
@@ -158,7 +161,7 @@ def build_status_snapshot(conn=None, refresh_live=True, fast=False):
                 pass
         elif refresh_live:
             try:
-                _refresh_live_portfolio(conn, load_config()["polymarket"])
+                _refresh_live_portfolio(conn, load_config()["polymarket"], maintain=False)
             except Exception as e:
                 storage.kv_set(conn, "pm_live_port_refresh_error", str(e)[:160])
         from .live_pm import filled_window_counts
@@ -169,7 +172,7 @@ def build_status_snapshot(conn=None, refresh_live=True, fast=False):
         week_cap = int(pm_cfg.get("live_max_orders_per_week", 40))
 
         open_rows = conn.execute(
-            "SELECT question, outcome, league, price, shares, size_matched, sold_shares, sale_proceeds, stake, status, game_start, placed_at, token_id "
+            "SELECT question, outcome, league, price, shares, size_matched, sold_shares, sale_proceeds, stake, status, game_start, placed_at, token_id, model_prob "
             "FROM live_orders WHERE status IN ('LIVE','FILLED') ORDER BY placed_at DESC LIMIT 30"
         ).fetchall()
         recent_rows = conn.execute(

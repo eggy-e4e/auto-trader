@@ -19,8 +19,24 @@ def http_bytes(url, params=None, timeout=25, retries=2):
                 "Accept": "application/json, text/csv, */*",
                 "Accept-Encoding": "gzip",
             })
+            start = time.monotonic()
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                data = resp.read()
+                buf = bytearray()
+                read1 = getattr(resp, "read1", None)
+                while True:
+                    rem = timeout - (time.monotonic() - start)
+                    if rem <= 0:
+                        raise TimeoutError(f"HTTP total timeout {timeout}s exceeded: {url[:80]}")
+                    if read1 is not None:
+                        chunk = read1(65536)
+                    else:
+                        chunk = resp.read()
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                    if read1 is None:
+                        break
+                data = bytes(buf)
                 if resp.headers.get("Content-Encoding", "").lower() == "gzip" or data[:2] == b"\x1f\x8b":
                     data = gzip.decompress(data)
                 return data

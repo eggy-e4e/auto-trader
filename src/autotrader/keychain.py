@@ -1,8 +1,10 @@
 """macOS Keychain storage for trading keys (service com.autotrader.keys).
 
-Secrets are never printed or returned by CLI status commands. Reads use the
-`/usr/bin/security` CLI; writes allow any local app to read the item (`-A`) so
-Python loops and the SwiftUI widget share the same unlocked login keychain.
+Secrets are never printed, placed in process argv, or returned by CLI status
+commands. Both reads and writes use `/usr/bin/security`; items are created with
+`-T /usr/bin/security` (no `-A`) so only Apple's security tool — invoked as a
+subprocess by both Python and the SwiftUI widget — is on the item's ACL, and any
+prior unrestricted ACL is replaced via delete + re-create on overwrite.
 """
 import functools
 import json
@@ -109,13 +111,21 @@ def set_secret(key, value):
         raise ValueError("Value must be non-empty single-line text")
     if not is_available():
         raise RuntimeError("macOS Keychain is only available on macOS")
-    p = subprocess.run(
-        [SECURITY_BIN, "add-generic-password", "-U", "-A", "-s", SERVICE, "-a", key, "-w", value],
+    # Delete + create (instead of -U) strips any legacy `-A` ACL and lets bare
+    # `-w` read from stdin without re-prompts; never put the secret in argv.
+    subprocess.run(
+        [SECURITY_BIN, "delete-generic-password", "-s", SERVICE, "-a", key],
         capture_output=True, text=True, timeout=10,
+    )
+    p = subprocess.run(
+        [SECURITY_BIN, "add-generic-password", "-s", SERVICE, "-a", key, "-T", SECURITY_BIN, "-w"],
+        input=f"{value}\n{value}\n", capture_output=True, text=True, timeout=10,
     )
     if p.returncode != 0:
         raise RuntimeError("Keychain write failed: " + (p.stderr or p.stdout).strip()[:120])
     get_secret.cache_clear()
+    if get_secret(key) != value:
+        raise RuntimeError("Keychain write verification failed")
 
 
 def delete_secret(key):

@@ -362,7 +362,12 @@ def perform_venue_action(conn, venue_id, action):
     raise ValueError(f"Unknown venue paper action {action!r}")
 
 
+class _VenueTickTimeout(BaseException):
+    pass
+
+
 def run_venue_paper_loop():
+    import threading
     full_cfg = load_config()
     venues = [v for v in ((full_cfg.get("perp_venues") or {}).keys() or ["dydx", "aster", "lighter"]) if venue_cfg(v, full_cfg).get("enabled", True)]
     conn = storage.connect()
@@ -371,6 +376,15 @@ def run_venue_paper_loop():
 
     def _sig(_a, _b):
         stop_flag["stop"] = True
+
+    tick_timeout = float(full_cfg.get("venue_paper_tick_timeout_sec", 90) or 90)
+    use_alarm = threading.current_thread() is threading.main_thread() and hasattr(signal, "setitimer")
+
+    def _on_alarm(_a, _b):
+        raise _VenueTickTimeout(f"venue tick exceeded {tick_timeout:.0f}s")
+
+    if use_alarm:
+        signal.signal(signal.SIGALRM, _on_alarm)
 
     signal.signal(signal.SIGTERM, _sig)
     signal.signal(signal.SIGINT, _sig)
@@ -381,8 +395,20 @@ def run_venue_paper_loop():
             if stop_flag["stop"]:
                 break
             try:
-                res = tick_venue_paper(conn, vid)
+                if use_alarm:
+                    signal.setitimer(signal.ITIMER_REAL, tick_timeout)
+                try:
+                    res = tick_venue_paper(conn, vid)
+                finally:
+                    if use_alarm:
+                        signal.setitimer(signal.ITIMER_REAL, 0)
                 print(f"[{time.strftime('%H:%M:%S')}] {vid} paper tick: {res}", flush=True)
+            except _VenueTickTimeout as e:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                print(f"[{time.strftime('%H:%M:%S')}] {vid} paper TICK TIMEOUT: {e}", flush=True)
             except Exception as e:
                 conn.rollback()
                 print(f"[{time.strftime('%H:%M:%S')}] {vid} paper tick ERROR: {type(e).__name__}: {str(e)[:160]}", flush=True)

@@ -3,8 +3,9 @@ import math
 import time
 
 from . import storage
-from .config import stop_file_exists
+from .config import DATA_DIR, stop_file_exists
 from .paper_pm import build_pm_candidates
+from .pm_external import build_external_fair_candidates
 from .polymarket.client import get_books, get_market_by_id
 from .polymarket.live_client import (
     cancel_all_own_orders,
@@ -149,8 +150,9 @@ def cancel_low_edge_bids(conn, pm_cfg, client, candidates, place=False):
             continue
         edge_at_bid = float(c.get("model_prob") or 0.0) - float(r["price"])
         min_edge = float(c.get("min_edge", pm_cfg.get("min_model_edge", 0.04)))
+        cancel_min_edge = float(c.get("cancel_min_edge", min_edge))
         blocked = bool(c.get("signal_block"))
-        if not blocked and edge_at_bid >= min_edge - 1e-9:
+        if not blocked and edge_at_bid >= cancel_min_edge - 1e-9:
             continue
         try:
             cancel_orders_safe(client, [r["order_id"]])
@@ -166,7 +168,7 @@ def cancel_low_edge_bids(conn, pm_cfg, client, candidates, place=False):
                 (st, sm, utc_iso(), note, r["id"]),
             )
             canceled += 1
-            reason = c.get("signal_block") or f"edge {edge_at_bid:+.3f} < min {min_edge:.3f} at bid {float(r['price']):.3f}"
+            reason = c.get("signal_block") or f"edge {edge_at_bid:+.3f} < cancel {cancel_min_edge:.3f} at bid {float(r['price']):.3f}"
             storage.log_signal(conn, "pm", r["id"], "LIVE_EDGE_CANCEL", reason, r["question"])
         except Exception as e:
             storage.log_signal(conn, "pm", r["id"], "LIVE_EDGE_CANCEL_ERR", str(e)[:140], r["question"])
@@ -431,6 +433,9 @@ def place_exit_sells(conn, pm_cfg, client, candidates, place=False, now_ts=None)
     ttl_min = pm_cfg.get("live_sell_ttl_minutes", 30)
     max_day = int(pm_cfg.get("live_max_sells_per_day", 20))
     cd_min = float(pm_cfg.get("sell_cooldown_minutes", 15))
+    is_external = pm_cfg.get("live_strategy") == "external_sharp_fair"
+    tp_pct = float(pm_cfg.get("external_tp_pct", 0.30))
+    tp_min_profit = float(pm_cfg.get("external_tp_min_profit_per_share", 0.03))
 
     day_prefix = now_dt.strftime("%Y-%m-%d")
     day_used = int(conn.execute("SELECT COUNT(*) FROM live_sales WHERE placed_at LIKE ?", (day_prefix + "%",)).fetchone()[0])
@@ -486,7 +491,13 @@ def place_exit_sells(conn, pm_cfg, client, candidates, place=False, now_ts=None)
         tick = float(bk.get("tick") or c.get("tick") or 0.01)
         sell_price = round(ba - tick if (ba - tick) > bb + 1e-9 else ba, 4)
         sell_edge = round(sell_price - q_est, 4)
-        if sell_edge < min_exit_edge - 1e-9:
+        ev_exit = sell_edge >= min_exit_edge - 1e-9
+        tp_exit = False
+        if is_external:
+            entry_price = float(b["price"])
+            tp_target = round(max(entry_price + tp_min_profit, min(q_est, entry_price * (1.0 + tp_pct))), 4)
+            tp_exit = sell_price >= tp_target - 1e-9
+        if not (ev_exit or tp_exit):
             continue
 
         exp_ts = compute_gtd_expiration(now_ts, ttl_min, b["game_start"], cutoff_minutes=cutoff_min)
@@ -505,13 +516,39 @@ def place_exit_sells(conn, pm_cfg, client, candidates, place=False, now_ts=None)
         )
         placed += 1
         day_used += 1
-        storage.log_signal(conn, "pm", b["id"], "LIVE_SELL_PLACE", f"post-only SELL {sh_to_sell} @ {sell_price:.3f}, q_est={q_est:.3f}, edge={sell_edge:+.3f}, bb/ba={bb:.2f}/{ba:.2f}", b["question"])
+        storage.log_signal(conn, "pm", b["id"], "LIVE_SELL_PLACE", f"post-only SELL {sh_to_sell} @ {sell_price:.3f}, q_est={q_est:.3f}, edge={sell_edge:+.3f}, mode={'TP' if tp_exit else 'EV'}, bb/ba={bb:.2f}/{ba:.2f}", b["question"])
     if placed:
         conn.commit()
     return placed
 
 
 def maintain_live(conn, cfg, client):
+    import fcntl
+    from pathlib import Path
+
+    row = conn.execute("PRAGMA database_list").fetchone()
+    db_file = row[2] if row and len(row) > 2 else None
+    lock_path = Path(db_file).with_suffix(".maintain.lock") if db_file else DATA_DIR / "pm_maintain.lock"
+    urgent = stop_file_exists() or storage.is_halted(conn, "pm")
+    deadline = time.time() + (15.0 if urgent else 0.0)
+    with open(lock_path, "w") as lf:
+        acquired = False
+        while True:
+            try:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+                break
+            except BlockingIOError:
+                if time.time() >= deadline:
+                    return
+                time.sleep(0.25)
+        try:
+            return _maintain_live_impl(conn, cfg, client)
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def _maintain_live_impl(conn, cfg, client):
     pm_cfg = cfg["polymarket"]
     now = utc_now()
     halted = storage.is_halted(conn, "pm")
@@ -638,6 +675,26 @@ def maintain_live(conn, cfg, client):
             storage.log_signal(conn, "pm", None, "LIVE_CANCEL_ALL", f"canceled {len(canceled_all)} session orders on STOP/halt", "")
 
 
+def _error_port(conn, msg):
+    cached = {}
+    try:
+        raw = storage.kv_get(conn, "pm_live_port_cache_json", "")
+        cached = json.loads(raw) if raw else {}
+    except Exception:
+        cached = {}
+    return {
+        "error": msg,
+        "equity": cached.get("equity"),
+        "cash_usd": cached.get("cash_usd"),
+        "open_exposure_total": cached.get("open_exposure_total"),
+        "peak_equity": cached.get("peak_equity"),
+        "match_exposure": {},
+        "open_count": 999,
+        "daily_realized_pnl": 0.0,
+        "stale_port": True,
+    }
+
+
 def _live_portfolio(conn, pm_cfg, client, cond_to_match):
     cash_usd = fetch_cash_usd(client)
     positions = _fetch_wallet_positions(client.wallet)
@@ -684,6 +741,14 @@ def preflight_info(client, pm_cfg):
     return info
 
 
+def _build_live_candidates(conn, cfg):
+    pm_cfg = cfg["polymarket"]
+    if pm_cfg.get("live_strategy") == "external_sharp_fair":
+        cands, skip_notes, _ = build_external_fair_candidates(conn, pm_cfg)
+        return cands, skip_notes
+    return build_pm_candidates(conn, cfg)
+
+
 def scan_live_pm(conn, cfg, client=None, place=False, confirm_live=False):
     pm_cfg = cfg["polymarket"]
     if place and confirm_live != "LIVE":
@@ -710,7 +775,7 @@ def scan_live_pm(conn, cfg, client=None, place=False, confirm_live=False):
 
     if preflight["approvals_ok"] and place_allowed:
         try:
-            candidates, skip_notes = build_pm_candidates(conn, cfg)
+            candidates, skip_notes = _build_live_candidates(conn, cfg)
             if place:
                 cancel_low_edge_bids(conn, pm_cfg, client, candidates, place=True)
                 requote_live_orders(conn, pm_cfg, client, place=True)
@@ -719,20 +784,19 @@ def scan_live_pm(conn, cfg, client=None, place=False, confirm_live=False):
             _resolve_condition_matches([c["condition_id"] for c in candidates] + list(cond_to_match.keys()), cond_to_match)
             port, w_open, _ = _live_portfolio(conn, pm_cfg, client, cond_to_match)
         except Exception as e:
-            return [], {"error": f"portfolio/candidate build failed (fail-closed): {str(e)[:140]}"}, [], preflight
+            return [], _error_port(conn, f"portfolio/candidate build failed (fail-closed): {str(e)[:140]}"), [], preflight
     else:
         candidates, _ = ([], [])
         if place or not place_allowed:
             try:
-                candidates, _ = build_pm_candidates(conn, cfg)
+                candidates, _ = _build_live_candidates(conn, cfg)
             except Exception:
                 pass
         port, w_open = {}, []
         try:
             port, w_open, _ = _live_portfolio(conn, pm_cfg, client, cond_to_match)
         except Exception as e:
-            port = {"error": str(e)[:140], "open_exposure_total": 0.0, "match_exposure": {}, "open_count": 999,
-                    "daily_realized_pnl": 0.0, "equity": 0.0, "peak_equity": 0.0}
+            port = _error_port(conn, str(e)[:140])
         block_reason = block_reason or "approvals incomplete (run pm-owner approve)"
 
     results = []
@@ -741,6 +805,16 @@ def scan_live_pm(conn, cfg, client=None, place=False, confirm_live=False):
         r["token_id"] for r in conn.execute("SELECT token_id FROM live_orders WHERE status IN ('LIVE','FILLED')").fetchall()
     }
     wallet_order_tokens = {str(_g(o, "asset_id")) for o in (w_open or []) if not _is_sell_order(o)}
+    active_match_keys = {
+        r["match_key"] for r in conn.execute(
+            "SELECT DISTINCT match_key FROM live_orders WHERE status IN ('LIVE','FILLED') AND match_key IS NOT NULL"
+        ).fetchall()
+    }
+    for o in (w_open or []):
+        if not _is_sell_order(o):
+            mk = cond_to_match.get(str(_g(o, "condition_id") or ""))
+            if mk:
+                active_match_keys.add(mk)
     free_cash = max(0.0, float(port.get("cash_usd") or 0.0) - reserved_open_order_usd(w_open))
     fill_day, fill_week = filled_window_counts(conn)
     att_day, att_week = order_window_counts(conn)
@@ -750,10 +824,10 @@ def scan_live_pm(conn, cfg, client=None, place=False, confirm_live=False):
     att_week_cap = int(pm_cfg.get("live_max_attempts_per_week", 120))
     port["order_budget"] = {"day_used": fill_day, "day_cap": day_cap, "week_used": fill_week, "week_cap": week_cap}
     port["attempt_budget"] = {"day_used": att_day, "day_cap": att_day_cap, "week_used": att_week, "week_cap": att_week_cap}
-    ttl_min = pm_cfg.get("live_order_ttl_minutes", 120)
+    ttl_min = pm_cfg.get("live_order_ttl_minutes", 720)
     now_ts = time.time()
 
-    if port.get("peak_equity") is not None and (port["peak_equity"] - port["equity"]) >= pm_cfg["max_drawdown_usd"] and not halted:
+    if port.get("peak_equity") is not None and port.get("equity") is not None and (port["peak_equity"] - port["equity"]) >= pm_cfg["max_drawdown_usd"] and not halted:
         storage.set_halted(conn, "pm", "Live PM max drawdown breached")
         halted = True
 
@@ -772,6 +846,10 @@ def scan_live_pm(conn, cfg, client=None, place=False, confirm_live=False):
             "SELECT 1 FROM live_orders WHERE market_id=? AND status IN ('LIVE','FILLED') LIMIT 1", (c["market_id"],)
         ).fetchone():
             c["decision"] = "already holding/open on this market/token"
+            results.append(c)
+            continue
+        if c.get("match_key") in active_match_keys:
+            c["decision"] = "one-leg-per-match: another leg already open/filled on this match"
             results.append(c)
             continue
         d = evaluate_bet(c, port, pm_cfg, halted=halted)
@@ -804,6 +882,7 @@ def scan_live_pm(conn, cfg, client=None, place=False, confirm_live=False):
             continue
         if not place:
             c["decision"] = f"WOULD PLACE post-only GTD @ {c['limit_price']:.2f} (dry-run)"
+            active_match_keys.add(c["match_key"])
             free_cash = round(free_cash - c["stake"], 6)
             fill_day += 1
             fill_week += 1
@@ -840,6 +919,7 @@ def scan_live_pm(conn, cfg, client=None, place=False, confirm_live=False):
         )
         conn.commit()
         active_token_ids.add(c["token_id"])
+        active_match_keys.add(c["match_key"])
         free_cash = round(max(0.0, free_cash - c["stake"]), 6)
         att_day += 1
         att_week += 1
@@ -853,6 +933,9 @@ def scan_live_pm(conn, cfg, client=None, place=False, confirm_live=False):
         port["open_count"] = port.get("open_count", 0) + 1
         placed.append(c)
         c["decision"] = f"PLACED LIVE post-only GTD @ {c['limit_price']:.2f} (exp {exp_ts})"
-        storage.log_signal(conn, "pm", c["market_id"], "PLACE_LIVE", c["decision"], f"px={c['price']} edge={edge}")
+        storage.log_signal(
+            conn, "pm", c["market_id"], "PLACE_LIVE", c["decision"],
+            f"px={c['price']} edge={edge} sharp={c.get('model_prob')} pm_mid={c.get('market_fair_prob')} cp={c.get('crowd_premium')}",
+        )
         results.append(c)
     return results, port, placed, preflight
