@@ -151,7 +151,8 @@ class TestKeychain(unittest.TestCase):
             env_path = os.path.join(td, ".env")
             with open(env_path, "w") as f:
                 f.write("PM_SESSION_PRIVATE_KEY=dotenv_key\nPM_DEPOSIT_WALLET_ADDRESS=0xdot\n")
-            with mock.patch.object(keychain, "get_secret", side_effect=lambda k: "kc_key" if k == "PM_SESSION_PRIVATE_KEY" else None):
+            with mock.patch("autotrader.envfile.sys_platform_darwin", return_value=True), \
+                    mock.patch.object(keychain, "get_secret", side_effect=lambda k: "kc_key" if k == "PM_SESSION_PRIVATE_KEY" else None):
                 clean = dict(os.environ)
                 clean.pop("PM_SESSION_PRIVATE_KEY", None)
                 with mock.patch.dict(os.environ, clean, clear=True):
