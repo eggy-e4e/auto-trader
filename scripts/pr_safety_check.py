@@ -109,6 +109,8 @@ def _is_comment(line):
 
 def _check_mainnet_urls(f, findings):
     for line in f.added:
+        if _is_comment(line):
+            continue
         for m in HL_MAINNET_URL_RE.finditer(line):
             url = m.group(0).rstrip(".,;")
             rest = url.split("api.hyperliquid.xyz", 1)[1]

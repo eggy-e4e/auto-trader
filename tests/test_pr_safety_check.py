@@ -113,6 +113,14 @@ class TestPrSafetyCheck(unittest.TestCase):
         parsed = parse_diff(d)
         self.assertEqual(parsed[0].path, "src/autotrader/venues/base.py")
 
+    def test_comment_lines_mentioning_forbidden_urls_or_guards_are_ignored(self):
+        d = make_diff("docs/notes.md" if False else "src/autotrader/example.py", added=[
+            "    # Never call https://api.hyperliquid.xyz/exchange from this module",
+            "    # Do not remove assert_testnet_url or C.MAINNET_API_URL here",
+            "    info_url = 'https://api.hyperliquid.xyz/info'",
+        ], is_new=True)
+        self.assertEqual(check_diff(d), [])
+
     def test_render_markdown_reports_status(self):
         self.assertIn("PASSED", render_markdown([]))
         md = render_markdown([{"rule": "mainnet_url", "file": "a.py", "detail": "bad"}])
