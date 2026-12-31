@@ -96,7 +96,7 @@ How to read this honestly:
 
 ## 4. Known limits of the paper fill model (`venue_paper.py` and shadow sleeves)
 
-Paper PnL in this repo is a **simplified simulation**, not a high-fidelity matching engine:
+Paper PnL in this repo is a **simplified simulation**, not a high-fidelity matching engine. For exact fee, slippage, funding sign conventions, and worked examples across sleeves, see [`docs/COST_MODEL.md`](COST_MODEL.md).
 
 1. **Top-of-book / mid fills without orderbook depth or queue position.** Paper entries fill at mid adjusted by fixed slippage (default `slip_bps` = 2.0 bps in `venue_paper`, plus explicit taker/maker fee rates `taker_fee_bps` = 5.0 bps and `maker_fee_bps` = 2.0 bps per `venue_cfg`). Real orders face spread crossing, partial fills, and queue priority.
 2. **Intrabar tie-break assumes the worst (SL first).** If a bar's high and low touch both the stop-loss and take-profit within one bar, the model resolves **stop-loss first**. Real tick order is unknown from OHLC alone.

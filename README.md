@@ -198,7 +198,7 @@ config.example.json        Sanitized default configuration
 
 ## Honest limitations & risk disclaimer
 
-Full numbers — frozen out-of-sample perp tests (no broad cross-coin edge found), the paused multi-DEX paper demo losses (−$82.73 across 145 closed paper trades), and tiny-sample Polymarket CLV stats — are documented in **[`docs/RESULTS.md`](docs/RESULTS.md)**.
+Full numbers — frozen out-of-sample perp tests (no broad cross-coin edge found), the paused multi-DEX paper demo losses (−$82.73 across 145 closed paper trades), and tiny-sample Polymarket CLV stats — are documented in **[`docs/RESULTS.md`](docs/RESULTS.md)**. Fee, slippage, funding sign, and mainnet-restatement math across sleeves is documented in **[`docs/COST_MODEL.md`](docs/COST_MODEL.md)**.
 
 - **This software can lose money.** Sports prediction markets and leveraged perpetuals are high-risk. There is no guarantee of edge, profit, or fill quality.
 - Backtests, simulated paper fills, and testnet fills diverge from live mainnet execution (maker queue position, spread, slippage, latency, funding, liquidation cascades). Quant research on this codebase found most 1m trend baselines had zero gross edge after walk-forward testing; treat all backtests and paper runs as hypotheses to falsify, not promises.
